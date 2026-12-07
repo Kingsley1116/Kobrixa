@@ -39,15 +39,15 @@
     "test:desktop:packaged": "node tests/desktop/packaged-smoke.mjs"
   },
   "devDependencies": {
-    "@electron/asar": "4.3.1",
+    "@electron/asar": "4.3.4",
     "@eslint/js": "^9.34.0",
-    "@types/node": "^26.6.5",
-    "eslint": "^10.12.0",
-    "eslint-config-prettier": "^10.1.8",
-    "prettier": "^3.9.10",
+    "@types/node": "^26.6.11",
+    "eslint": "^10.16.0",
+    "eslint-config-prettier": "^10.1.9",
+    "prettier": "^3.10.2",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.71.1",
-    "vitest": "^5.0.3",
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^5.1.2",
     "yaml": "^2.9.1"
   }
 }
