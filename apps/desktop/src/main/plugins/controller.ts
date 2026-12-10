@@ -1,4 +1,8 @@
-import { realWorkerFoundation, type PersistenceClockKind } from "./persistence/clock.js";
+import {
+  assertPersistenceClock,
+  deadlineForClock,
+  type PersistenceClockKind,
+} from "./persistence/clock.js";
 import { DeviceSettingsMigrationGate } from "./persistence/device-settings-migration.js";
 import {
   createDeviceSettingsHost,
@@ -1384,12 +1388,12 @@ export async function composeDesktopMain(
   input: DesktopMainCompositionInput & { persistenceClockKind?: PersistenceClockKind },
   test?: DesktopCompositionTestOptions,
 ): Promise<DesktopMainComposition> {
-  const { profile, coreActions } = input.foundationOptions;
-  const foundationOptions = realWorkerFoundation(
-    input.foundationOptions,
-    input.persistenceClockKind,
-  );
-  const { now } = foundationOptions;
+  const { persistenceClockKind } = input;
+  const { profile, coreActions, now } = input.foundationOptions;
+  assertPersistenceClock(persistenceClockKind, now);
+  const foundationOptions = persistenceClockKind
+    ? { ...input.foundationOptions, now }
+    : input.foundationOptions;
   profile.assertHeld();
   if (input.legacyDeviceWriter && input.legacyDeviceWriter.sourceKey !== DEVICE_PREFERENCES_SOURCE)
     throw new Error("Foreign legacy device writer.");
@@ -1594,7 +1598,7 @@ export async function composeDesktopMain(
         profile,
         root,
         workerEntry,
-        ...(input.persistenceClockKind ? { clockKind: input.persistenceClockKind } : {}),
+        ...(persistenceClockKind ? { clockKind: persistenceClockKind } : {}),
         now,
         ...(test?.worker ? { testControl: test.worker.control } : {}),
       });
@@ -2942,7 +2946,7 @@ export function createPersistenceClaims170(input: {
 }
 export function createNativePersistenceActions170(input: {
   claims: (action: string) => NativeClaim170 | null;
-  backend: Pick<PersistenceBackend, "destinations">;
+  backend: Pick<PersistenceBackend, "destinations" | "now">;
   currentScope: (scope: CoreWindowScope) => boolean;
   now: () => number;
   choose: (suggestedName: string) => Promise<string | null>;
@@ -2965,7 +2969,11 @@ export function createNativePersistenceActions170(input: {
         action,
         scope: claim.scope,
         nativePath,
-        deadlineMonotonicMs: claim.deadline,
+        deadlineMonotonicMs: deadlineForClock(
+          claim.deadline,
+          input.now,
+          input.backend.now ?? input.now,
+        ),
       });
       if (!current()) {
         await input.backend.destinations.release(destination);

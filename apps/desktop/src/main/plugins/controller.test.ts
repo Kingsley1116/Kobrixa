@@ -5345,3 +5345,64 @@ it("keeps device settings mutations behind pristine import while unrelated setti
     await f.cleanup();
   }
 });
+
+it("forwards the injected foundation options and clock by identity to the factory and worker", async () => {
+  const f = await compositionInput();
+  const now = () => 0;
+  f.input.foundationOptions.now = now;
+  try {
+    const composition = await composeDesktopMain(f.input);
+    try {
+      expect(f.factory.mock.calls[0]![0]).toBe(f.input.foundationOptions);
+      expect(vi.mocked(worker170.startPersistenceWorker).mock.lastCall?.[0].now).toBe(now);
+    } finally {
+      await composition.dispose();
+    }
+  } finally {
+    await f.cleanup();
+  }
+});
+
+it.each(["hrtime", "node-performance"] as const)(
+  "rejects a non-canonical %s clock before foundation or worker admission",
+  async (persistenceClockKind) => {
+    const f = await compositionInput();
+    try {
+      await expect(composeDesktopMain({ ...f.input, persistenceClockKind })).rejects.toThrow(
+        "clock-domain-mismatch",
+      );
+      expect(f.factory).not.toHaveBeenCalled();
+      expect(worker170.startPersistenceWorker).not.toHaveBeenCalled();
+    } finally {
+      await f.cleanup();
+    }
+  },
+);
+
+import { hrtimeMilliseconds } from "./persistence/clock.js";
+it("keeps the declared clock while the foundation factory is pending", async () => {
+  const f = await compositionInput();
+  const factory = f.factory.getMockImplementation()!;
+  const options = f.input.foundationOptions;
+  options.now = hrtimeMilliseconds;
+  f.factory.mockImplementation(async (received) => {
+    await Promise.resolve();
+    expect(received.now).toBe(hrtimeMilliseconds);
+    return factory(received);
+  });
+  try {
+    const pending = composeDesktopMain({ ...f.input, persistenceClockKind: "hrtime" });
+    options.now = () => 0;
+    const composition = await pending;
+    try {
+      expect(f.factory).toHaveBeenCalledOnce();
+      expect(vi.mocked(worker170.startPersistenceWorker).mock.lastCall?.[0].now).toBe(
+        hrtimeMilliseconds,
+      );
+    } finally {
+      await composition.dispose();
+    }
+  } finally {
+    await f.cleanup();
+  }
+});

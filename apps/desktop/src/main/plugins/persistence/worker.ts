@@ -1,4 +1,4 @@
-import { hrtimeMilliseconds, persistenceClock, type PersistenceClockKind } from "./clock.js";
+import { assertPersistenceClock, persistenceClock, type PersistenceClockKind } from "./clock.js";
 import { projectImportItem } from "./import-journal.js";
 import { JsonFormatReader } from "./stream-json.js";
 import { ReserveNotAdmittedError } from "./engine-port.js";
@@ -430,16 +430,7 @@ export async function startPersistenceWorker(input: {
   input.profile.assertHeld();
   const clockKind = input.clockKind ?? "node-performance";
   const now = persistenceClock(clockKind);
-  if (
-    input.now &&
-    input.now !== now &&
-    !(
-      clockKind === "node-performance" &&
-      (input.now === performance.now ||
-        (input.clockKind === undefined && input.now !== hrtimeMilliseconds))
-    )
-  )
-    throw new Error("clock-domain-mismatch");
+  assertPersistenceClock(input.clockKind, input.now);
   const root = await storeRootPath(input.root, input.profile);
   if (!path.isAbsolute(input.workerEntry)) throw new Error("invalid-worker-entry");
   if (workerEpochs.get(root) === input.profile.hostEpoch) throw new Error("recovery-blocked");
@@ -923,7 +914,7 @@ export async function startPersistenceWorker(input: {
     return barrier;
   }
   const backend: PersistenceBackend = {
-    clockKind,
+    ...(input.clockKind ? { clockKind } : {}),
     now,
     engine,
     reads: {

@@ -1,4 +1,4 @@
-import { hrtimeMilliseconds } from "./clock.js";
+import { hrtimeMilliseconds, persistenceClock } from "./clock.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { SettingsResourceV1, SettingsSnapshot, RecordMeta } from "@kobrixa/plugin-protocol";
 import { mkdtemp, rm, mkdir, realpath, writeFile, unlink, symlink, link } from "node:fs/promises";
@@ -119,17 +119,18 @@ async function launch(
   const profile = { hostEpoch, assertHeld() {} };
   const root = await openStoreRoot({ userData, profile });
   let control: PersistenceFaultControl | undefined;
+  const now = persistenceClock(clockKind);
   const started = await startPersistenceWorker({
     profile,
     root,
     workerEntry: entry,
     clockKind,
-
+    now,
     testControl: (c) => {
       control = c;
     },
   });
-  return { ...started, profile, control: control! };
+  return { ...started, profile, now, control: control! };
 }
 function make(owner: PublicationTicket["owner"], bytes: Uint8Array): PublicationTicket {
   const id = randomUUID();
@@ -1285,7 +1286,7 @@ async function hostFor(
   });
   const host = await createPersistenceHost({
     profile: env.profile,
-    now: () => performance.now(),
+    now: env.now,
     hasPermission: () => true,
     composition: {
       backend: env.backend,
@@ -2618,7 +2619,7 @@ async function negativeHost(userData: string, journal: (row: unknown) => void) {
   });
   const host = await createPersistenceHost({
     profile: env.profile,
-    now: () => performance.now(),
+    now: env.now,
     hasPermission: (_p, p) => !denied.has(p),
     composition: {
       backend: env.backend,

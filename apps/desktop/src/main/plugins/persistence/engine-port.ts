@@ -109,7 +109,9 @@ import type { ExportDestination } from "./actions.js";
 import type { LegacySourceResolver } from "./import-sources.js";
 export type { PersistenceOwner } from "@kobrixa/plugin-runtime";
 export interface PersistenceBackend {
+  /** Explicit configuration requires a canonical clock on both sides. */
   readonly clockKind?: PersistenceClockKind;
+  /** Clock for native storage tickets, barriers and leases. In-process fixtures default to the host clock. */
   readonly now?: () => number;
   readonly engine: PersistenceEnginePort;
   readonly reads: PersistenceReadPort;

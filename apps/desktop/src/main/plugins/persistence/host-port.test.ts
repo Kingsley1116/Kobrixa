@@ -2,7 +2,7 @@ import type { RecordMeta } from "@kobrixa/plugin-protocol";
 import { createHash, randomUUID } from "node:crypto";
 import { expect, it, vi, onTestFinished } from "vitest";
 import type { DrainRequest, StorageRequestMap } from "@kobrixa/plugin-protocol";
-import { createPersistenceHost } from "./host-port.js";
+import { createPersistenceHost, lifecycleEvidence } from "./host-port.js";
 import { settingsRequests } from "./settings-service.js";
 import { bindPersistenceRoutes170 } from "../controller.js";
 import type { PersistenceBackend, PublicationTicket, StoredRecovery } from "./engine-port.js";
@@ -2367,15 +2367,123 @@ it.each(["retry", "discard"] as const)(
 it.each(["node-performance", "hrtime"] as const)(
   "composes external offers and the host in the %s worker domain",
   async (kind) => {
-    const { persistenceClock, hrtimeMilliseconds, realWorkerFoundation } =
-      await import("./clock.js");
+    const { persistenceClock } = await import("./clock.js");
     const f = fixture();
-    const wrongSource =
-      kind === "node-performance" ? () => hrtimeMilliseconds() : () => performance.now();
-    const foundation = realWorkerFoundation({ ...f.input, now: wrongSource }, kind);
+    const now = persistenceClock(kind);
+    Object.assign(f.backend, { clockKind: kind, now });
+    await expect(createPersistenceHost(f.input)).rejects.toThrow("clock-domain-mismatch");
+    const foundation = f.input;
+    foundation.now = now;
     expect(foundation.now).toBe(persistenceClock(kind));
-    Object.assign(f.backend, { clockKind: kind, now: persistenceClock(kind) });
     const host = await createPersistenceHost(foundation);
-    await host.dispose();
+    try {
+      expect(lifecycleEvidence(f.backend, now)).toBe(f.backend.evidence);
+      const flush = vi.spyOn(f.backend.evidence, "flush");
+      const before = now();
+      const offer = host.participant.freeze(owner, "shutdown", before + 10000);
+      const report = await host.participant.drain(offer, foundation.composition.dispatchDrain);
+      const after = now();
+      expect(report.blocker).toBe(false);
+      // Shutdown flushes both the frozen barrier and the final namespace capture.
+      expect(flush).toHaveBeenCalledTimes(2);
+      for (const result of flush.mock.results) {
+        const { completedMonotonicMs } = await result.value;
+        expect(completedMonotonicMs).toBeGreaterThanOrEqual(before);
+        expect(completedMonotonicMs).toBeLessThanOrEqual(after);
+      }
+    } finally {
+      await host.dispose();
+    }
   },
 );
+
+it.each([9, 10])(
+  "judges a foreign worker flush at host receipt %i against deadline 10",
+  async (received) => {
+    const f = fixture();
+    let time = 0;
+    f.input.now = () => time;
+    Object.assign(f.backend, { now: () => 50000 });
+    const capture = vi.spyOn(f.backend.evidence, "capture");
+    f.backend.evidence.flush = async () => {
+      time = received;
+      return {
+        completedMonotonicMs: 50001,
+        state: "saved",
+        accepted: [],
+        unknown: [],
+        incomplete: [],
+      };
+    };
+    const host = await createPersistenceHost(f.input);
+    try {
+      const offer = host.participant.freeze(owner, "shutdown", 10);
+      const report = await host.participant.drain(offer, f.input.composition.dispatchDrain);
+      expect(capture).toHaveBeenCalledWith({ kind: "namespace", owner }, 50010);
+      expect(report.blocker).toBe(received >= 10);
+    } finally {
+      await host.dispose();
+    }
+  },
+);
+
+it("bounds proof-only reads in each domain and observes foreign evidence at receipt", async () => {
+  const f = fixture();
+  let time = 0;
+  const now = () => time;
+  Object.assign(f.backend, { now: () => 50000 });
+  const observe = vi.fn<NonNullable<typeof f.backend.evidence.observe>>(async () => {
+    time += 5;
+    return {
+      completedMonotonicMs: 50001,
+      state: "saved",
+      accepted: [],
+      incomplete: [],
+      unknown: [],
+    };
+  });
+  f.backend.evidence.observe = observe;
+  const port = lifecycleEvidence(f.backend, now);
+  const barrier = port.capture({ kind: "namespace", owner }, 2);
+  expect(barrier.deadlineMonotonicMs).toBe(50002);
+  await expect(port.observe!(barrier, [], 10)).resolves.toMatchObject({ completedMonotonicMs: 5 });
+  expect(observe).toHaveBeenCalledWith(barrier, [], 50010);
+  await expect(port.observe!(barrier, [], 10)).rejects.toThrow("expired");
+  expect(observe).toHaveBeenLastCalledWith(barrier, [], 50005);
+});
+
+it("preserves an in-time producer stamp when the shared fixture clock advances before delivery", async () => {
+  const f = fixture();
+  let time = 0;
+  f.input.now = () => time;
+  Object.assign(f.backend, { now: f.input.now });
+  f.backend.evidence.flush = async () => {
+    time = 11;
+    return { completedMonotonicMs: 9, state: "saved", accepted: [], unknown: [], incomplete: [] };
+  };
+  const host = await createPersistenceHost(f.input);
+  try {
+    const offer = host.participant.freeze(owner, "shutdown", 10);
+    expect((await host.participant.drain(offer, f.input.composition.dispatchDrain)).blocker).toBe(
+      false,
+    );
+  } finally {
+    await host.dispose();
+  }
+});
+
+it("rejects malformed worker stamps at both receipt boundaries", async () => {
+  const f = fixture();
+  Object.assign(f.backend, { now: () => 5000 });
+  f.backend.evidence.observe = f.backend.evidence.flush = async () => ({
+    completedMonotonicMs: NaN,
+    state: "saved",
+    accepted: [],
+    unknown: [],
+    incomplete: [],
+  });
+  const port = lifecycleEvidence(f.backend, f.input.now);
+  const barrier = port.capture({ kind: "namespace", owner }, 10);
+  await expect(port.flush(barrier)).rejects.toThrow("invalid-completion-stamp");
+  await expect(port.observe!(barrier, [], 10)).rejects.toThrow("invalid-completion-stamp");
+});

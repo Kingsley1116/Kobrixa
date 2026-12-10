@@ -1,3 +1,4 @@
+import { deadlineForClock } from "./clock.js";
 import { wallExpiry as projectWallExpiry } from "./wall-expiry.js";
 import { randomUUID } from "node:crypto";
 import type { ResourceOwner, Handle, PersistenceResult } from "@kobrixa/plugin-protocol";
@@ -767,7 +768,14 @@ export function createPersistenceRecovery(deps: Dependencies) {
         )
           stale();
         begun = true;
-        await backend.output.begin(job, current, destination, bytes, digest, deadline);
+        await backend.output.begin(
+          job,
+          current,
+          destination,
+          bytes,
+          digest,
+          deadlineForClock(deadline, deps.now, backend.now ?? deps.now),
+        );
         for (let offset = 0; offset < bytes;) {
           if (
             control.signal.aborted ||

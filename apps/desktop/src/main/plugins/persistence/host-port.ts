@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { hrtimeMilliseconds, persistenceClock } from "./clock.js";
+import { assertPersistenceClock, deadlineForClock, persistenceClock } from "./clock.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createBoundSettingsService, settingsRequests } from "./settings-service.js";
 import { createPersistenceRecovery } from "./recovery-port.js";
@@ -26,7 +26,7 @@ import type {
   CoreActionValidationPort,
   PersistenceParticipant,
 } from "@kobrixa/plugin-runtime";
-import type { PersistenceBackend } from "./engine-port.js";
+import type { PersistenceBackend, StampedBarrierEvidence } from "./engine-port.js";
 import type { PersistenceActionAdapter } from "./actions.js";
 import type {
   ResourceOwner,
@@ -102,18 +102,45 @@ export interface PersistenceCompositionInput {
   dispatchDrain: DrainDispatcher;
   imports: LegacyImportHostPort;
 }
+/** Native barrier handles stay in the backend domain, including their original proof identity. */
+export function lifecycleEvidence(backend: PersistenceBackend, now: () => number) {
+  const { evidence, now: storeNow } = backend;
+  if (!storeNow || storeNow === now) return evidence;
+  const bound = (deadline: number) => deadlineForClock(deadline, now, storeNow);
+  function atReceipt(result: StampedBarrierEvidence) {
+    if (!Number.isFinite(result.completedMonotonicMs) || result.completedMonotonicMs < 0)
+      throw new Error("invalid-completion-stamp");
+    return { ...result, completedMonotonicMs: now() };
+  }
+  return {
+    ...evidence,
+    capture: (scope, deadline) => evidence.capture(scope, bound(deadline)),
+    ...(evidence.captureDrain && {
+      captureDrain: (scope, deadline, retained) =>
+        evidence.captureDrain!(scope, bound(deadline), retained),
+    }),
+    async flush(barrier) {
+      return atReceipt(await evidence.flush(barrier));
+    },
+    ...(evidence.observe && {
+      async observe(barrier, tickets, deadline) {
+        const result = atReceipt(await evidence.observe!(barrier, tickets, bound(deadline)));
+        if (result.completedMonotonicMs >= deadline) throw new Error("expired");
+        return result;
+      },
+    }),
+  } satisfies PersistenceBackend["evidence"];
+}
 function constructServices(input: Parameters<typeof createPersistenceHost>[0]) {
   const { backend, sources, events, dispatchDrain } = input.composition;
-  if (
-    backend.clockKind &&
-    (backend.now !== persistenceClock(backend.clockKind) ||
-      (backend.clockKind === "hrtime"
-        ? input.now !== hrtimeMilliseconds
-        : input.now === hrtimeMilliseconds))
-  )
+  const now = input.now;
+  assertPersistenceClock(backend.clockKind, now);
+  if (backend.clockKind && backend.now !== persistenceClock(backend.clockKind))
     throw new Error("clock-domain-mismatch");
-  const now = backend.now ?? input.now,
-    wall = Date.now;
+  const storeNow = backend.now ?? now;
+  const storeDeadline = (deadline: number) => deadlineForClock(deadline, now, storeNow);
+  const evidence = lifecycleEvidence(backend, now);
+  const wall = Date.now;
   // T8 publishes these permissions. Keep the F factory signature while using the exact local names.
   const permission = (principal: Principal, value: string) =>
     input.hasPermission(principal, value as Permission);
@@ -156,7 +183,7 @@ function constructServices(input: Parameters<typeof createPersistenceHost>[0]) {
     ...storageRequestSchemas,
     ...persistenceActionRequestSchemas,
   };
-  const boundSettings = createBoundSettingsService({ backend, sources, events, now });
+  const boundSettings = createBoundSettingsService({ backend, sources, events, now: storeNow });
   const settings = settingsRequests(backend);
   const recovery = createPersistenceRecovery({
     backend,
@@ -210,7 +237,11 @@ function constructServices(input: Parameters<typeof createPersistenceHost>[0]) {
           wall() < stored.expiresAt &&
           backend.engine.publishRecovery
         )
-          result = await backend.engine.publishRecovery(stored.ticket, stored.sealedPin, deadline);
+          result = await backend.engine.publishRecovery(
+            stored.ticket,
+            stored.sealedPin,
+            storeDeadline(deadline),
+          );
       } catch {
         return { ...report, state: "uncertain", blocker: true };
       }
@@ -289,7 +320,7 @@ function constructServices(input: Parameters<typeof createPersistenceHost>[0]) {
           registrations.set(key, registration);
         }
         const admitted = registration;
-        const deadlineMonotonicMs = now() + 10000;
+        const deadlineMonotonicMs = storeNow() + 10000;
         await recovery.persistCheckpoint(
           owner,
           () => registrations.get(key) === admitted,
@@ -361,9 +392,9 @@ function constructServices(input: Parameters<typeof createPersistenceHost>[0]) {
     },
     fence(o, d) {
       frozen.add(ownerKey(o));
-      return backend.engine.fence(o, d);
+      return backend.engine.fence(o, storeDeadline(d));
     },
-    fenceTarget: (o, id, d) => backend.engine.fenceTarget(o, id, d),
+    fenceTarget: (o, id, d) => backend.engine.fenceTarget(o, id, storeDeadline(d)),
     hasDiscardedProjection: (owner) =>
       records
         .admittedWrites(owner)
@@ -428,9 +459,9 @@ function constructServices(input: Parameters<typeof createPersistenceHost>[0]) {
       }
     },
     evidence: {
-      ...backend.evidence,
+      ...evidence,
       async flush(barrier) {
-        const result = await backend.evidence.flush(barrier);
+        const result = await evidence.flush(barrier);
         const incomplete = result.incomplete.filter(
           (id) => !discardedTicket(barrier.scope.owner, id),
         );
@@ -448,9 +479,9 @@ function constructServices(input: Parameters<typeof createPersistenceHost>[0]) {
       },
       capture(scope, deadline) {
         sweep();
-        return backend.evidence.captureDrain
-          ? backend.evidence.captureDrain(scope, deadline, true)
-          : backend.evidence.capture(scope, deadline);
+        return evidence.captureDrain
+          ? evidence.captureDrain(scope, deadline, true)
+          : evidence.capture(scope, deadline);
       },
     },
     reads: backend.reads,
@@ -463,10 +494,13 @@ function constructServices(input: Parameters<typeof createPersistenceHost>[0]) {
             !discardedTicket(o, w.ticket.id) &&
             w.retained &&
             w.state === "sealed" &&
-            now() < w.retained.expiresMonotonicMs,
+            storeNow() < w.retained.expiresMonotonicMs,
         );
       return write?.retained
-        ? { kind: "complete-staging", expiresMonotonicMs: write.retained.expiresMonotonicMs }
+        ? {
+            kind: "complete-staging",
+            expiresMonotonicMs: deadlineForClock(write.retained.expiresMonotonicMs, storeNow, now),
+          }
         : { kind: "checkpoint-only" };
     },
     async recover(owner, report, current, unresolved, restartBlocker, ownerRecovery) {
@@ -577,7 +611,7 @@ function constructServices(input: Parameters<typeof createPersistenceHost>[0]) {
             ? {
                 ticket: write.ticket,
                 sealedPin:
-                  write.retained && now() < write.retained.expiresMonotonicMs
+                  write.retained && storeNow() < write.retained.expiresMonotonicMs
                     ? write.retained.pin
                     : null,
               }
@@ -684,9 +718,25 @@ function constructServices(input: Parameters<typeof createPersistenceHost>[0]) {
     evidence: backend.evidence,
     live: (o) => sources.current(o),
     permission,
-    now,
+    now: storeNow,
     wall,
-    checkpoint: lifecycle,
+    checkpoint: {
+      ...lifecycle,
+      finalGrant(owner, write) {
+        const grant = lifecycle.finalGrant(owner, write);
+        if (!grant || storeNow === now) return grant;
+        return {
+          ...grant,
+          deadlineMonotonicMs: storeDeadline(grant.deadlineMonotonicMs),
+          ...(grant.deviceDrain && {
+            deviceDrain: {
+              ...grant.deviceDrain,
+              expiresMonotonicMs: storeDeadline(grant.deviceDrain.expiresMonotonicMs),
+            },
+          }),
+        };
+      },
+    },
     retainForRecovery: true,
     retainedFinalRequest,
   });
@@ -697,7 +747,7 @@ function constructServices(input: Parameters<typeof createPersistenceHost>[0]) {
     adapter: input.actionAdapter,
     live: (o) => sources.current(o),
     permission,
-    now,
+    now: storeNow,
     wall,
   });
   function trackDrain<T>(operation: Promise<T>): Promise<T> {
