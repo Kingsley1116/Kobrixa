@@ -1,3 +1,4 @@
+import { persistenceClock } from "../../apps/desktop/src/main/plugins/persistence/clock.js";
 import assert from "node:assert/strict";
 import { readFile, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -239,7 +240,7 @@ async function run() {
       let nextFolder = 0;
       let loadRuntime: FoundationDiagnostics | undefined;
       const authority = new AuthorityContexts(profile.hostEpoch);
-      const now = () => performance.now();
+      const now = persistenceClock("node-performance");
       win = new BrowserWindow({
         width: 1000,
         height: 760,
@@ -311,6 +312,7 @@ async function run() {
           }
           return foundation;
         },
+        persistenceClockKind: "node-performance",
         foundationOptions: {
           profile,
           now,

@@ -1,3 +1,4 @@
+import { persistenceClock } from "../../apps/desktop/src/main/plugins/persistence/clock.js";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { readFile, realpath, writeFile } from "node:fs/promises";
@@ -84,7 +85,7 @@ export function runStdio(): void {
     window: BrowserWindow | undefined,
     cleanup: Json | undefined;
   let restoreDrain = () => {};
-  const now = () => performance.now();
+  const now = persistenceClock("node-performance");
   const primary = startPrimary(
     app,
     async (profile) => {
@@ -190,6 +191,7 @@ export function runStdio(): void {
                 providerFactory: (catalog) =>
                   createFakeDeviceProvider({ catalog, now: options.now }).provider,
               }),
+            persistenceClockKind: "node-performance",
             foundationOptions: {
               profile,
               authority,

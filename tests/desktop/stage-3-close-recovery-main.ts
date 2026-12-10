@@ -1,3 +1,4 @@
+import { persistenceClock } from "../../apps/desktop/src/main/plugins/persistence/clock.js";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -24,7 +25,7 @@ import type {
 // The worker, disk store, persistence participant and close/update coordinators
 // are production implementations. Device, UI, updater and plugin process ports
 // are explicitly resource-free adapters; they cannot prove stop or process exit.
-const now = () => performance.now();
+const now = persistenceClock("node-performance");
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const clean: DeviceDisposition = { stopConfirmed: true, journalCommitted: true, faultIds: [] };
@@ -40,6 +41,7 @@ async function launch(input: WorkerInput) {
   const root = await openStoreRoot({ userData: input.directory, profile: input.profile });
   let control: PersistenceFaultControl | undefined;
   const started = await startPersistenceWorker({
+    clockKind: "node-performance",
     profile: input.profile,
     root,
     workerEntry: input.workerEntry,

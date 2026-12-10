@@ -1,6 +1,7 @@
 /** W18a acceptance host: real shipped processes, router, persistence worker and generic UI.
  * Provider exchanges are synthetic. This entry never represents unchanged installed-product UI.
  */
+import { persistenceClock } from "../../apps/desktop/src/main/plugins/persistence/clock.js";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { readFile, realpath, writeFile } from "node:fs/promises";
@@ -272,6 +273,7 @@ function run(): void {
         });
         const journal = createJournal(createJournalFilesystem(await realpath(userData)), profile);
         await journal.load();
+        const now = persistenceClock("node-performance");
         live = await composeDesktopMain(
           {
             createFoundation: (options) =>
@@ -287,12 +289,13 @@ function run(): void {
                   return fake.provider;
                 },
               }),
+            persistenceClockKind: "node-performance",
             foundationOptions: {
               profile,
               authority,
               journal,
               coreActions: actions,
-              now: () => performance.now(),
+              now,
               hasPermission: (p, permission) =>
                 p.kind === "core"
                   ? currentScope(p) &&

@@ -1,3 +1,4 @@
+import { persistenceClock } from "../../apps/desktop/src/main/plugins/persistence/clock.js";
 import { startPrimary } from "../../apps/desktop/src/main/plugins/profile-writer-lock.js";
 import { runRssPressure } from "./b2-process-rss-pressure.js";
 import { startRss } from "./b2-process-rss-observer.js";
@@ -1156,7 +1157,7 @@ export async function createFoundationFixture(): Promise<FoundationFixture> {
       const pressureQueue = pressure ? observeWorkQueue(WorkQueue) : undefined;
       let pressureFolder = 0;
       let optionalPolicy: OptionalWire | undefined;
-      const now = () => performance.now(),
+      const now = persistenceClock("node-performance"),
         userData = app.getPath("userData");
       const win = new BrowserWindow({
         width: 1024,
@@ -1475,9 +1476,10 @@ export async function createFoundationFixture(): Promise<FoundationFixture> {
               source.resources = observed;
             }
         }
-        const compositionInput: DesktopMainCompositionInput = {
+        const compositionInput: Parameters<typeof composeDesktopMain>[0] = {
           ...(deviceWriter ? { legacyDeviceWriter: deviceWriter } : {}),
           createFoundation: acceptanceFoundation,
+          persistenceClockKind: "node-performance",
           foundationOptions: {
             profile,
             authority,

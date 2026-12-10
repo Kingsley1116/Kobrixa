@@ -1,5 +1,6 @@
 // Test-only Node composition: real entry + SDK transport, broker/router and generic UI state.
 // This is deliberately distinct from composeDesktopMain/native/product acceptance.
+import { persistenceClock } from "../../apps/desktop/src/main/plugins/persistence/clock.js";
 import assert from "node:assert/strict";
 import { MessageChannel } from "node:worker_threads";
 import { randomUUID } from "node:crypto";
@@ -927,7 +928,7 @@ export function runNativeMotor() {
         const sourceFor = (sourceKey: string) =>
           sources.find((source) => source.sourceKey === sourceKey);
         const authority = new AuthorityContexts(profile.hostEpoch);
-        const now = () => performance.now();
+        const now = persistenceClock("node-performance");
         win = new BrowserWindow({
           width: 1000,
           height: 760,
@@ -994,6 +995,7 @@ export function runNativeMotor() {
             });
             return foundation;
           },
+          persistenceClockKind: "node-performance",
           foundationOptions: {
             profile,
             now,

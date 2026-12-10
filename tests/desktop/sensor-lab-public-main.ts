@@ -1,3 +1,4 @@
+import { persistenceClock } from "../../apps/desktop/src/main/plugins/persistence/clock.js";
 import assert from "node:assert/strict";
 import { labClickTargetScript } from "./sensor-lab-click-target.js";
 import path from "node:path";
@@ -280,6 +281,7 @@ export function runNativeLab(): void {
           profile,
         );
         await journal.load();
+        const now = persistenceClock("node-performance");
         composition = await composeDesktopMain(
           {
             createFoundation: (options) =>
@@ -288,12 +290,13 @@ export function runNativeLab(): void {
                 providerFactory: (catalog) =>
                   createFakeDeviceProvider({ catalog, now: options.now }).provider,
               }),
+            persistenceClockKind: "node-performance",
             foundationOptions: {
               profile,
               authority,
               journal,
               coreActions: actions,
-              now: () => performance.now(),
+              now,
               hasPermission: (p, permission) =>
                 p.kind === "core"
                   ? currentScope(p) &&
