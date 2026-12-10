@@ -616,6 +616,7 @@ test(
       worker.postMessage({
         version: 1,
         kind: "boot",
+        clockKind: "node-performance",
         hostEpoch: "10000000-0000-4000-8000-000000000001",
         root,
         held,

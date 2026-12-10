@@ -254,8 +254,8 @@ it.skipIf(!installedResources)(
     const { Worker } = require("node:worker_threads");
     const { mkdirSync, realpathSync } = require("node:fs");
     const path = require("node:path");
-    const directory = path.join(process.cwd(), "store");
-    mkdirSync(directory, { mode: 0o700 });
+    const directory = path.join(process.cwd(), "userData", "plugins", "persistence-v1");
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
     const root = realpathSync(directory);
     // Match the host's openStoreRoot bootstrap before passing its private root.
     mkdirSync(path.join(root, "namespaces"), { mode: 0o700 });
@@ -283,7 +283,7 @@ it.skipIf(!installedResources)(
       if (ready && code === 0) process.stdout.write("installed-worker-ready-and-exited");
       else process.exitCode = 4;
     });
-    worker.postMessage({ version: 1, kind: "boot", hostEpoch: "10000000-0000-4000-8000-000000000001", root, held });
+    worker.postMessage({ version: 1, kind: "boot", clockKind: "hrtime", hostEpoch: "10000000-0000-4000-8000-000000000001", root, held });
   `;
     const child = spawn(process.execPath, ["-e", script, entry], {
       cwd,

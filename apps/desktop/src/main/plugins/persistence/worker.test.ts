@@ -3651,3 +3651,28 @@ it("rejects a real worker configured with a mismatched clock domain before launc
       startPersistenceWorker({ profile, root, workerEntry: entry, ...clocks }),
     ).rejects.toThrow("clock-domain-mismatch");
 });
+
+it("rejects a boot without clockKind before reporting ready", async () => {
+  const { Worker } = await import("node:worker_threads");
+  const worker = new Worker(entry, { workerData: {} });
+  const messages: unknown[] = [];
+  worker.on("message", (message) => messages.push(message));
+  try {
+    const error = new Promise<Error>((resolve) => worker.once("error", resolve));
+    const held = new SharedArrayBuffer(16 + 1024 * 16 + 1024 * 4);
+    Atomics.store(new Int32Array(held), 0, 1);
+    worker.postMessage({
+      version: 1,
+      kind: "boot",
+      hostEpoch: randomUUID(),
+      root: directory,
+      held,
+    });
+    const failure = await error;
+    expect(failure.stack).toContain("ZodError");
+    expect(failure.stack).toMatch(/"path":\s*\[\s*"clockKind"\s*\]/);
+    expect(messages).toEqual([]);
+  } finally {
+    await worker.terminate();
+  }
+});
