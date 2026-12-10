@@ -77,6 +77,9 @@ import {
   importPlanSchema,
   importItemEvidenceSchema,
   storedRecoverySchema,
+  decodeRecoveryEnvelope,
+  recoveryReportByteLimit,
+  recoveryEnvelopeSchema,
   publicationTicketSchema,
   sameImportAttempt,
   sameImportValue,
@@ -2508,12 +2511,15 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
     await this.writeDocument(owner, "recovery", value.checkpoint, document);
   }
   async saveRecovery(value: StoredRecovery): Promise<void> {
-    storedRecoverySchema.parse(value);
+    value = storedRecoverySchema.parse(value);
+    const admittedBytes = Buffer.byteLength(JSON.stringify(value.report));
     if (value.ticket && ownerKey(value.ticket.owner) !== ownerKey(value.owner))
       throw new Error("stale");
     if (value.sealedPin) {
       const e = value.ticket ? this.entries.get(value.ticket.id) : undefined;
       const pin = this.pins.get(value.sealedPin);
+      const wall = Math.floor(Date.now());
+      const now = this.fs.now();
       if (
         !e ||
         !sameImportValue(e.ticket, value.ticket) ||
@@ -2521,15 +2527,21 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
         pin.ticket !== e.ticket.id ||
         pin.owner !== ownerKey(value.owner) ||
         e.retained?.pin !== value.sealedPin ||
-        this.fs.now() >= e.retained.expiresMonotonicMs ||
+        !(now >= 0 && now < e.retained.expiresMonotonicMs) ||
         !["sealed", "publishing", "unknown", "committed"].includes(e.state) ||
         e.received !== e.size
       )
         throw new Error("incomplete");
-      const expiresAt = Math.min(
-        value.expiresAt ?? Infinity,
-        Date.now() + e.retained.expiresMonotonicMs - this.fs.now(),
-      );
+      // Direct subtraction can round up to an integer even before adding the epoch.
+      const floorDifference = (deadline: number, sample: number) => {
+        const d = Math.floor(deadline),
+          m = Math.floor(sample);
+        return d - m - Number(deadline - d < sample - m);
+      };
+      const remaining = floorDifference(e.retained.expiresMonotonicMs, now);
+      if (!Number.isSafeInteger(wall) || wall < 0 || !Number.isSafeInteger(remaining))
+        throw new Error("invalid-time");
+      const expiresAt = Math.min(value.expiresAt ?? Infinity, wall + remaining);
       value = {
         ...value,
         expiresAt,
@@ -2543,7 +2555,11 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
         },
       };
     }
-    await this.writeDocument(value.owner, "recovery", value.id, { formatVersion: 1, value });
+    const document = recoveryEnvelopeSchema.parse({ formatVersion: 1, value });
+    const finalBytes = Buffer.byteLength(JSON.stringify(document.value.report));
+    if (finalBytes > recoveryReportByteLimit || finalBytes > admittedBytes)
+      throw new Error("size-limit");
+    await this.writeDocument(value.owner, "recovery", value.id, document);
   }
   async recoveryPage(cursor?: Handle): ReturnType<PersistenceEvidencePort["recoveryPage"]> {
     const all: StoredRecovery[] = [];
@@ -2553,9 +2569,8 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
         const head = await ns.head(loc);
         if (head?.target.kind !== "recovery") continue;
         await ns.verify(loc, head);
-        const raw = JSON.parse(
-          Buffer.from(await this.fs.bytes(ns.object(loc, head), 2097152)).toString("utf8"),
-        );
+        const bytes = Buffer.from(await this.fs.bytes(ns.object(loc, head), 2097152));
+        const raw = JSON.parse(bytes.toString("utf8"));
         assertDiskFormat(raw);
         if ("checkpoint" in raw) {
           const document = checkpointDocumentSchema.parse(raw);
@@ -2569,8 +2584,7 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
           if (raw.id !== head.target.key) throw new Error("corrupt");
           continue;
         }
-        z.strictObject({ formatVersion: z.literal(1), value: storedRecoverySchema }).parse(raw);
-        const value = storedRecoverySchema.parse(raw.value);
+        const { value } = decodeRecoveryEnvelope(raw, bytes);
         if (value.id !== head.target.key || value.owner.sourceKey !== ns.sourceKey)
           throw new Error("corrupt");
         // Retained handles are worker capabilities, not durable UUID-based authority.
@@ -2768,8 +2782,9 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
       }
       if (head.target.kind !== "recovery") continue;
       await ns.verify(loc, head);
+      const bytes = await this.fs.bytes(ns.object(loc, head), 2097152);
       const raw = JSON.parse(
-        Buffer.from(await this.fs.bytes(ns.object(loc, head), 2097152)).toString("utf8"),
+        new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
       );
       assertDiskFormat(raw);
       if ("checkpoint" in raw) {
@@ -2783,9 +2798,7 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
         );
         if (raw.id !== head.target.key) throw new Error("corrupt");
       } else {
-        const { value: row } = z
-          .strictObject({ formatVersion: z.literal(1), value: storedRecoverySchema })
-          .parse(raw);
+        const { value: row } = decodeRecoveryEnvelope(raw, bytes);
         if (row.id !== head.target.key || row.owner.sourceKey !== source)
           throw new Error("corrupt");
         rows.set(row.id, row);

@@ -317,6 +317,122 @@ export const storedRecoverySchema = z.strictObject({
   sealedPin: h.nullable(),
   expiresAt: n.nullable(),
 });
+export const recoveryEnvelopeSchema = z.strictObject({
+  formatVersion: z.literal(1),
+  value: storedRecoverySchema,
+});
+
+export const recoveryReportByteLimit = 8192;
+const recoveryReport = storedRecoverySchema.shape.report;
+const historicalTime = z.number().min(0).max(Number.MAX_SAFE_INTEGER);
+const historicalRecoveryEnvelope = recoveryEnvelopeSchema.extend({
+  value: storedRecoverySchema.extend({
+    // For sums >= 1, a result below 0.5 requires exact cancellation
+    // against a sample >= 0.5 (spacing 2^-53). For sums in (0,1)
+    // that sample is < 1: only progress + 30000 can win, and the
+    // integer wall cancels 30000. Progress rounded up by at most 2^-39;
+    // the later sample is >= progress, with spacing at least 2^-91
+    // when the positive remainder is below half a deadline grid step.
+    expiresAt: historicalTime.refine(
+      (time) =>
+        time > 0 &&
+        !Number.isInteger(time) &&
+        (Number.isInteger(time * 2 ** 53) || (time < 2 ** -39 && Number.isInteger(time * 2 ** 91))),
+    ),
+    report: recoveryReport.extend({
+      records: z
+        .array(
+          recoveryReport.shape.records.element.extend({
+            expiresAt: historicalTime.exactOptional(),
+          }),
+        )
+        .max(2),
+    }),
+  }),
+});
+
+// Only disk readers use this branch. Zod returns independent copies for both parses.
+export function decodeRecoveryEnvelope(raw: unknown, bytes: Uint8Array) {
+  const strict = recoveryEnvelopeSchema.safeParse(raw);
+  if (strict.success) return strict.data;
+  const legacy = historicalRecoveryEnvelope.safeParse(raw);
+  if (!legacy.success) throw strict.error;
+
+  const value = legacy.data.value;
+  const { ticket, report, expiresAt } = value;
+  // Undo the old min operations before measuring the admitted report.
+  const ceiling = Math.ceil(expiresAt);
+  const input = recoveryEnvelopeSchema.safeParse({
+    ...legacy.data,
+    value: {
+      ...value,
+      expiresAt: ceiling,
+      report: {
+        ...report,
+        records: report.records.map((r) =>
+          r.payload === "complete-staging" && r.expiresAt === expiresAt
+            ? { ...r, expiresAt: ceiling }
+            : r,
+        ),
+      },
+    },
+  });
+  if (!input.success) throw strict.error;
+  const admittedRow = input.data.value;
+  const { recovery = value.id, retryAction, ...beforeStamp } = admittedRow.report;
+  const records = admittedRow.report.records.map((r) =>
+    r.payload === "complete-staging"
+      ? { ...r, expiresAt: Math.min(r.expiresAt ?? Infinity, expiresAt) }
+      : r,
+  );
+  let original: string;
+  try {
+    original = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw strict.error;
+  }
+  function reproduces(admitted: typeof beforeStamp, producingTicket: typeof ticket) {
+    return (
+      Buffer.byteLength(JSON.stringify(admitted)) <= recoveryReportByteLimit &&
+      JSON.stringify({
+        formatVersion: 1,
+        value: {
+          ...admittedRow,
+          expiresAt,
+          report: { ...admitted, recovery, ...(retryAction ? { retryAction } : {}), records },
+          ticket: producingTicket,
+        },
+      }) === original
+    );
+  }
+
+  // host-port supplies the recovery identity before retain measures its argument.
+  // retain appends the retry action; an existing retry action keeps its position.
+  const hostReport = { ...beforeStamp, recovery };
+  if (!reproduces(hostReport, ticket)) {
+    // Captured inputs supplied IDs before admission and used a different ticket key order.
+    const capturedTicket = ticket && {
+      id: ticket.id,
+      owner: ticket.owner,
+      deadlineMonotonicMs: ticket.deadlineMonotonicMs,
+      target: ticket.target,
+      metadata:
+        ticket.metadata.kind === "record"
+          ? {
+              kind: ticket.metadata.kind,
+              deleted: ticket.metadata.deleted,
+              record: ticket.metadata.record,
+            }
+          : ticket.metadata,
+    };
+    if (!reproduces(admittedRow.report, capturedTicket)) throw strict.error;
+  }
+  value.expiresAt = Math.floor(expiresAt);
+  for (const item of report.records)
+    if (item.payload === "complete-staging" && item.expiresAt === expiresAt)
+      item.expiresAt = value.expiresAt;
+  return recoveryEnvelopeSchema.parse(legacy.data);
+}
 export const persistenceScopeSchema = z.union([
   z.strictObject({ kind: z.literal("namespace"), owner: persistenceOwnerSchema }),
   z.strictObject({ kind: z.literal("target"), owner: persistenceOwnerSchema, recordId: h }),
