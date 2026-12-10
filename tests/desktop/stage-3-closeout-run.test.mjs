@@ -154,7 +154,8 @@ test("slow native jobs are separately required on every platform; B2 consumes su
   const read = async (file) => parse(await readFile(path.join(root, file), "utf8"));
   const ci = await read(".github/workflows/ci.yml");
   const acceptance = await read(".github/workflows/stage-3-acceptance.yml");
-  assert.equal(ci.jobs.platform["timeout-minutes"], 30);
+  // Windows run 46090885365 reached package:archive and hit the job limit at 30m06s.
+  assert.equal(ci.jobs.platform["timeout-minutes"], 45);
   assert.ok(ci.jobs.result.needs.includes("stage3"));
   assert.match(ci.jobs.result.steps.at(-1).run, /n.stage3.result !== expected/);
   assert.equal(ci.jobs.stage3.uses, "./.github/workflows/stage-3-acceptance.yml");
