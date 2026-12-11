@@ -60,6 +60,8 @@ export interface PersistenceEnginePort {
   seal(ticket: PublicationTicket, byteLength: number, sha256: Sha256): Promise<void>;
   publish(ticket: PublicationTicket): Promise<{
     disposition: "not-committed" | "committed" | "unknown";
+    /** First store confirmation in the backend clock domain, when available. */
+    completedMonotonicMs?: number;
     receipt?: Receipt<SettingsRevision | RecordRevision>;
   }>;
   fence(owner: PersistenceOwner, deadlineMonotonicMs: number): readonly Handle[];
@@ -269,6 +271,8 @@ export type CheckpointRegistration = Readonly<{
   binding: ReservationBinding | null;
   state: "open" | "final" | "interrupted";
 }>;
+export type DurableDocument = { state: "durable"; completedMonotonicMs: number };
+
 export interface PersistenceEvidencePort {
   /** A successful worker reply confirmed cleanup of this exact record write. */
   confirmedAbort?(ticket: PublicationTicket): boolean;
@@ -279,7 +283,10 @@ export interface PersistenceEvidencePort {
     deadlineMonotonicMs: number,
     ownerRetained?: boolean,
   ): PersistenceBarrier;
-  saveCheckpoint?(owner: PersistenceOwner, value: CheckpointRegistration): Promise<void>;
+  saveCheckpoint?(
+    owner: PersistenceOwner,
+    value: CheckpointRegistration,
+  ): Promise<void | DurableDocument>;
   retainSealed?(ticket: PublicationTicket): Promise<SealedPayloadPin>;
   capture(scope: PersistenceScope, deadlineMonotonicMs: number): PersistenceBarrier;
   flush(barrier: PersistenceBarrier): Promise<StampedBarrierEvidence>;
@@ -312,7 +319,7 @@ export interface PersistenceEvidencePort {
     cursor?: Handle,
   ): Promise<{ items: readonly StoredRecovery[]; nextCursor: Handle | null }>;
   loadRecovery(id: Handle): Promise<StoredRecovery | null>;
-  saveRecovery(value: StoredRecovery): Promise<void>;
+  saveRecovery(value: StoredRecovery): Promise<void | DurableDocument>;
   removeRecovery(id: Handle): Promise<void>;
 }
 

@@ -1,4 +1,4 @@
-import type { CheckpointRegistration } from "./engine-port.js";
+import type { CheckpointRegistration, DurableDocument } from "./engine-port.js";
 import { z } from "zod";
 import { recordMetaSchema } from "../../../../../../packages/plugin-protocol/src/storage.js";
 import { persistenceOwnerSchema } from "./namespace.js";
@@ -103,9 +103,15 @@ const importTagDocumentSchema = z.strictObject({
   formatVersion: z.literal(1),
   tag: importTagSchema,
 });
-type Outcome = Awaited<ReturnType<PersistenceEnginePort["publish"]>>;
-type Settlement =
-  { disposition: "aborted" } | { disposition: "committed"; receipt: DiskHead["receipt"] };
+type Committed = {
+  disposition: "committed";
+  receipt: DiskHead["receipt"];
+  completedMonotonicMs: number;
+};
+type Outcome =
+  | Committed
+  | { disposition: "unknown" | "not-committed"; receipt?: never; completedMonotonicMs?: never };
+type Settlement = { disposition: "aborted" } | Committed;
 type Entry = {
   ticket: PublicationTicket;
   ns: Namespace;
@@ -412,15 +418,16 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
         throw new Error("revision-mismatch");
     }
   }
+  private committed(e: Entry, receipt = e.head!.receipt): Committed {
+    // confirm() installs finished before any committed outcome is observable.
+    return { disposition: "committed", receipt, completedMonotonicMs: e.finished! };
+  }
   private forgetEntry(id: string, e: Entry): void {
     if (e.state !== "committed" && e.state !== "aborted") return;
     // Retain a second bounded window for barriers captured before live-entry expiry.
     this.tombstones.set(id, {
       ticket: e.ticket,
-      settlement:
-        e.state === "committed"
-          ? { disposition: e.state, receipt: e.head!.receipt }
-          : { disposition: e.state },
+      settlement: e.state === "committed" ? this.committed(e) : { disposition: e.state },
       until: this.fs.now() + 120000,
     });
     while (this.tombstones.size > 1024)
@@ -1025,7 +1032,7 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
   }
   async publish(ticket: PublicationTicket): Promise<Outcome> {
     const e = this.entry(ticket);
-    if (e.state === "committed") return { disposition: "committed", receipt: e.head!.receipt };
+    if (e.state === "committed") return this.committed(e);
     if (e.state === "unknown" || e.state === "publishing") return this.reconcile(ticket);
     const previous = this.publication.get(ticket.owner.sourceKey) ?? Promise.resolve();
     const run = previous.catch(() => {}).then(() => this.publishOne(e));
@@ -1192,7 +1199,7 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
         /* Committed receipt survives; referenced bytes keep their charge. */
       });
       await this.fs.fault("receipt-send");
-      return { disposition: "committed", receipt: e.head.receipt };
+      return this.committed(e);
     } catch (error) {
       if (gate.dispatched) {
         e.state = "unknown";
@@ -1234,8 +1241,7 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
   }
   async reconcile(ticket: PublicationTicket): Promise<Outcome> {
     const e = this.entry(ticket);
-    if (!e.busy && e.state === "committed")
-      return { disposition: "committed", receipt: e.head!.receipt };
+    if (!e.busy && e.state === "committed") return this.committed(e);
     if (e.state === "aborted") return { disposition: "not-committed" };
     if (isFirstImportPlan(ticket.target) && this.quarantined(ticket))
       return { disposition: "unknown" };
@@ -1259,7 +1265,7 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
     return outcome;
   }
   private async checkAndClean(e: Entry): Promise<Outcome> {
-    if (e.state === "committed") return { disposition: "committed", receipt: e.head!.receipt };
+    if (e.state === "committed") return this.committed(e);
     if (e.state === "aborted") return { disposition: "not-committed" };
     if (e.busy) return { disposition: "unknown" };
     const dispatched = e.gate.dispatched || e.recoveryGate?.dispatched;
@@ -1274,7 +1280,7 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
         await e.ns.verify(e.location, current);
         await this.fs.syncDirectory(e.location.directory);
         this.confirm(e);
-        return { disposition: "committed", receipt: current.receipt };
+        return this.committed(e, current.receipt);
       }
       if (dispatched) {
         if ((current?.receipt.commitId ?? null) !== (e.old?.receipt.commitId ?? null))
@@ -1981,7 +1987,7 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
     kind: "import" | "recovery",
     key: string,
     value: unknown,
-  ): Promise<void> {
+  ): Promise<DurableDocument> {
     if (kind === "import" && key.startsWith("import/")) value = importDocumentSchema.parse(value);
     const bytes = Buffer.from(JSON.stringify(value)),
       identity = JSON.stringify([owner.sourceKey, kind, key]);
@@ -1993,7 +1999,8 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
       if (result.disposition === "unknown") throw new Error("publish-uncertain");
       this.documentWrites.delete(identity);
       if (result.disposition === "committed") this.forgetCompletedDocument(previous.ticket);
-      if (result.disposition === "committed" && Buffer.from(previous.bytes).equals(bytes)) return;
+      if (result.disposition === "committed" && Buffer.from(previous.bytes).equals(bytes))
+        return { state: "durable", completedMonotonicMs: result.completedMonotonicMs };
       if (result.disposition === "committed") throw new Error("reload-import");
     }
     const ticket: PublicationTicket = {
@@ -2030,6 +2037,7 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
     this.documentWrites.delete(identity);
     if (outcome.disposition !== "committed") throw new Error("not-committed");
     this.forgetCompletedDocument(ticket);
+    return { state: "durable", completedMonotonicMs: outcome.completedMonotonicMs };
   }
   private forgetCompletedDocument(ticket: PublicationTicket): void {
     // These host-only journal/recovery writes return no write handle or ticket.
@@ -2498,7 +2506,10 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
     this.evidencePages.set(nextCursor, { ...page, offset: next });
     return { keys, nextCursor };
   }
-  async saveCheckpoint(owner: PersistenceOwner, value: CheckpointRegistration): Promise<void> {
+  async saveCheckpoint(
+    owner: PersistenceOwner,
+    value: CheckpointRegistration,
+  ): Promise<DurableDocument> {
     const document = checkpointDocumentSchema.parse({ formatVersion: 1, ...value });
     const bytes = await this.auxiliary(owner, "recovery", value.checkpoint);
     if (!bytes) throw new Error("stale");
@@ -2508,9 +2519,9 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
       !(await this.ownsCheckpoint(owner, value.checkpoint, value.record.id))
     )
       throw new Error("stale");
-    await this.writeDocument(owner, "recovery", value.checkpoint, document);
+    return this.writeDocument(owner, "recovery", value.checkpoint, document);
   }
-  async saveRecovery(value: StoredRecovery): Promise<void> {
+  async saveRecovery(value: StoredRecovery): Promise<DurableDocument> {
     value = storedRecoverySchema.parse(value);
     const admittedBytes = Buffer.byteLength(JSON.stringify(value.report));
     if (value.ticket && ownerKey(value.ticket.owner) !== ownerKey(value.owner))
@@ -2559,7 +2570,7 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
     const finalBytes = Buffer.byteLength(JSON.stringify(document.value.report));
     if (finalBytes > recoveryReportByteLimit || finalBytes > admittedBytes)
       throw new Error("size-limit");
-    await this.writeDocument(value.owner, "recovery", value.id, document);
+    return this.writeDocument(value.owner, "recovery", value.id, document);
   }
   async recoveryPage(cursor?: Handle): ReturnType<PersistenceEvidencePort["recoveryPage"]> {
     const all: StoredRecovery[] = [];
@@ -2942,7 +2953,7 @@ export class AtomicStore implements PersistenceEnginePort, PersistenceReadPort {
     const e = this.entries.get(id);
     if (e) {
       if (e.busy || (ticket && !sameImportValue(e.ticket, ticket))) return null;
-      if (e.state === "committed") return { disposition: "committed", receipt: e.head!.receipt };
+      if (e.state === "committed") return this.committed(e);
       return e.state === "aborted" ? { disposition: "aborted" } : null;
     }
     const saved = this.tombstones.get(id);

@@ -53,7 +53,7 @@ function ticket(
   };
 }
 async function setup(
-  fault: (point: PersistenceFaultPoint) => Promise<void> = async () => {},
+  fault: (point: PersistenceFaultPoint, edge: "before" | "after") => Promise<void> = async () => {},
   directorySyncSupported?: boolean,
 ) {
   const root = await mkdtemp(path.join(tmpdir(), "atomic-"));
@@ -836,7 +836,9 @@ it("committed durable import evidence stays terminal after target deletion", asy
     };
     await stage(env.store, deletion, new Uint8Array());
     expect((await env.store.publish(deletion)).disposition).toBe("committed");
-    expect(await env.store.reconcileImport(p.original)).toEqual(committed);
+    const { completedMonotonicMs, ...historical } = committed;
+    expect(completedMonotonicMs).toBe(0);
+    expect(await env.store.reconcileImport(p.original)).toEqual(historical);
     expect((await env.store.importReceipts(owner, p.id))[0]?.ticket).toEqual(a);
     await expect(env.store.admitImport(owner, p.id, "one")).rejects.toThrow("stale");
   } finally {
@@ -1113,8 +1115,10 @@ it("restart after tagged destination head before receipt reconciles original wit
       next = new AtomicStore(fs);
     await next.initialize();
     const current = { ...owner, hostEpoch: fs.profile.hostEpoch, processEpoch: randomUUID() };
-    expect(await next.reconcileImport(p.original)).toEqual(receipt);
-    expect(await next.reconcileImport(a)).toEqual(receipt);
+    const { completedMonotonicMs, ...historical } = receipt;
+    expect(completedMonotonicMs).toBe(0);
+    expect(await next.reconcileImport(p.original)).toEqual(historical);
+    expect(await next.reconcileImport(a)).toEqual(historical);
     expect((await next.importReceipts(current, p.id))[0]?.ticket).toEqual(a);
     for (const t of [p.original, a])
       for (const run of [
@@ -1246,7 +1250,7 @@ it("T5: sealed pins validate original ticket, preserve TTL and reject fabricated
         errors: [],
       },
     };
-    await expect(env.store.saveRecovery(row)).rejects.toThrow();
+    await expect(env.store.saveRecovery(row)).rejects.toThrow("incomplete");
     await env.store.saveRecovery({ ...row, sealedPin: pin.pin });
     env.advance(20000);
     expect([...(await env.store.read(owner, pin.pin, 0, 2))]).toEqual([1, 2]);
@@ -1333,6 +1337,7 @@ it("T5 fence conflict: retained core retry uses original ticket after drain, nev
     expect([...(await env.store.read(owner, held.pin, 0, 1))]).toEqual([1]);
     expect(await env.store.publishRecovery(t, held.pin, 11000)).toMatchObject({
       disposition: "committed",
+      completedMonotonicMs: 1000,
     });
   } finally {
     await env.close();
@@ -1495,8 +1500,13 @@ it("T5: final registration updates persist under a fence and foreign owners cann
       binding: null,
       state: "final" as const,
     };
-    await expect(env.store.saveCheckpoint({ ...owner, generation: 2 }, value)).rejects.toThrow();
-    await env.store.saveCheckpoint(owner, value);
+    await expect(env.store.saveCheckpoint({ ...owner, generation: 2 }, value)).rejects.toThrow(
+      "stale",
+    );
+    expect(await env.store.saveCheckpoint(owner, value)).toEqual({
+      state: "durable",
+      completedMonotonicMs: 0,
+    });
     expect(
       JSON.parse(
         Buffer.from((await env.store.auxiliary(owner, "recovery", checkpoint))!).toString("utf8"),
@@ -2285,6 +2295,136 @@ it("checks the gate in force when the dispatched publication completed", async (
       90,
     );
     expect(result).toMatchObject({ state: "unknown", unknown: [t.id], accepted: [] });
+  } finally {
+    await env.close();
+  }
+});
+
+it("returns first confirmation at 20 after delivery at 30 and through settlement replay", async () => {
+  const env = await setup(async (point, edge) => {
+    if (point === "receipt-send" && edge === "before") env.advance(10);
+  });
+  try {
+    const bytes = Buffer.from("first"),
+      t = ticket(bytes);
+    await stage(env.store, t, bytes);
+    env.advance(20);
+    const result = await env.store.publish(t);
+    expect(env.fs.now()).toBe(30);
+    expect(result.completedMonotonicMs).toBe(20);
+    expect(result.disposition).toBe("committed");
+    expect(await env.store.publish(t)).toEqual(result);
+    expect(await env.store.reconcile(t)).toEqual(result);
+    expect(env.store.settlement(t.id, t)).toEqual(result);
+    env.advance(120001);
+    const next = { ...ticket(bytes), deadlineMonotonicMs: env.fs.now() + 10000 };
+    await env.store.reserve(next, bytes.length);
+    expect(env.store.settlement(t.id, t)).toEqual(result);
+    await expect(env.store.publish(t)).rejects.toThrow("stale");
+  } finally {
+    await env.close();
+  }
+});
+
+it.each([
+  ["after-publish", 30],
+  ["receipt-send", 20],
+] as const)("reconciles the first confirmation after the %s fault", async (fault, expected) => {
+  const env = await setup(async (point) => {
+    if (point === fault) throw Error("lost publication reply");
+  });
+  try {
+    const bytes = Buffer.from("reconcile"),
+      t = ticket(bytes);
+    await stage(env.store, t, bytes);
+    env.advance(20);
+    expect(await env.store.publish(t)).toEqual({ disposition: "unknown" });
+    env.advance(10);
+    const result = await env.store.reconcile(t);
+    expect(result.disposition).toBe("committed");
+    expect(result.completedMonotonicMs).toBe(expected);
+    env.advance(10);
+    expect(await env.store.reconcile(t)).toEqual(result);
+  } finally {
+    await env.close();
+  }
+});
+
+it("returns the joined recovery write's confirmation after forgetting the document entry", async () => {
+  const env = await setup(async (point, edge) => {
+    if (point === "receipt-send" && edge === "before") env.advance(10);
+  });
+  try {
+    const row = {
+      id: randomUUID(),
+      owner,
+      ticket: null,
+      sealedPin: null,
+      expiresAt: null,
+      report: {
+        state: "uncertain" as const,
+        blocker: true,
+        pendingSettings: false,
+        records: [],
+        errors: [],
+      },
+    };
+    env.advance(20);
+    const first = env.store.saveRecovery(row);
+    const joined = env.store.saveRecovery(row);
+    const different = env.store.saveRecovery({
+      ...row,
+      report: { ...row.report, pendingSettings: true },
+    });
+    await expect(different).rejects.toThrow("reload-import");
+    const durable = { state: "durable", completedMonotonicMs: 20 };
+    expect(await first).toEqual(durable);
+    expect(await joined).toEqual(durable);
+    expect(env.fs.now()).toBe(30);
+    expect(await env.store.saveRecovery(row)).toEqual({
+      state: "durable",
+      completedMonotonicMs: 30,
+    });
+  } finally {
+    await env.close();
+  }
+});
+
+it("rejects uncommitted and uncertain document writes and reuses the eventual confirmation", async () => {
+  let fault: PersistenceFaultPoint | undefined = "before-publish";
+  const env = await setup(async (point) => {
+    if (point === fault) throw Error("injected write failure");
+  });
+  try {
+    const row = {
+      id: randomUUID(),
+      owner,
+      ticket: null,
+      sealedPin: null,
+      expiresAt: null,
+      report: {
+        state: "uncertain" as const,
+        blocker: true,
+        pendingSettings: false,
+        records: [],
+        errors: [],
+      },
+    };
+    await expect(env.store.saveRecovery(row)).rejects.toThrow("not-committed");
+    fault = "receipt-send";
+    env.advance(20);
+    const reconcile = vi
+      .spyOn(env.store, "reconcile")
+      .mockResolvedValueOnce({ disposition: "unknown" });
+    await expect(env.store.saveRecovery(row)).rejects.toThrow("publish-uncertain");
+    expect(reconcile).toHaveBeenCalledOnce();
+    reconcile.mockRestore();
+    fault = undefined;
+    env.advance(10);
+    expect(await env.store.saveRecovery(row)).toEqual({
+      state: "durable",
+      completedMonotonicMs: 20,
+    });
   } finally {
     await env.close();
   }

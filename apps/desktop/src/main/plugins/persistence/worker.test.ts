@@ -3676,3 +3676,74 @@ it("rejects a boot without clockKind before reporting ready", async () => {
     await worker.terminate();
   }
 });
+
+it.each(["node-performance", "hrtime", "undeclared"] as const)(
+  "returns producer confirmation in the %s backend domain, including before the save wrapper returns",
+  async (kind) => {
+    const profile = { hostEpoch: randomUUID(), assertHeld() {} };
+    const userData = path.join(directory, randomUUID());
+    await mkdir(userData);
+    const root = await openStoreRoot({ userData, profile });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const { backend } = await startPersistenceWorker({
+      profile,
+      root,
+      workerEntry: entry,
+      ...(kind === "undeclared"
+        ? { now: () => performance.now() }
+        : { clockKind: kind, now: persistenceClock(kind) }),
+    });
+    try {
+      const now = backend.now!;
+      const owner = ownerFor(profile.hostEpoch),
+        bytes = Buffer.from("domain");
+      const t = { ...make(owner, bytes), deadlineMonotonicMs: now() + 10000 };
+      await stage(backend, t, bytes);
+      const before = now();
+      const published = await backend.engine.publish(t);
+      expect(published.disposition).toBe("committed");
+      expect(published.completedMonotonicMs).toBeGreaterThanOrEqual(before);
+      expect(published.completedMonotonicMs).toBeLessThanOrEqual(now());
+      if (kind === "undeclared") {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(await backend.engine.reconcile(t)).toEqual(published);
+      }
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const save = backend.evidence.saveRecovery.bind(backend.evidence);
+      backend.evidence.saveRecovery = async (...args) => {
+        try {
+          return await save(...args);
+        } finally {
+          release();
+        }
+      };
+      const start = now();
+      const pending = backend.evidence.saveRecovery({
+        id: randomUUID(),
+        owner,
+        expiresAt: null,
+        sealedPin: null,
+        ticket: null,
+        report: {
+          state: "uncertain",
+          blocker: true,
+          pendingSettings: false,
+          records: [],
+          errors: [],
+        },
+      });
+      await released;
+      const releasedAt = now();
+      const result = await pending;
+      expect(result?.state).toBe("durable");
+      expect(result?.completedMonotonicMs).toBeGreaterThanOrEqual(start);
+      expect(result?.completedMonotonicMs).toBeLessThan(releasedAt);
+      expect(result?.completedMonotonicMs).toBeLessThanOrEqual(now());
+    } finally {
+      await backend.dispose();
+    }
+  },
+);
