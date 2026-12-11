@@ -118,7 +118,7 @@ function fixture(boundary) {
       async publish(t) {
         calls.push("publish");
         persisted = JSON.parse(buffers.get(t.id).toString());
-        return { disposition: "committed", receipt };
+        return { disposition: "committed", receipt, completedMonotonicMs: 20 };
       },
     },
   };
@@ -209,8 +209,46 @@ for (const boundary of SEMANTIC_IMPORT_BOUNDARIES)
         assert.throws(() => assertSemanticPause({ ...evidence, attempt: null }));
       if (boundary === "after-plan")
         assert.throws(() => assertSemanticPause({ ...evidence, journal: null }));
-      if (boundary === "after-barrier")
+      if (boundary === "after-barrier") {
         assert.throws(() => assertSemanticPause({ ...evidence, barrierReadback: null }));
+        const invalidStamp = /Invalid barrier completion stamp/;
+        for (const [mutate, error] of [
+          [
+            (o) => {
+              delete o.outcome.completedMonotonicMs;
+            },
+            invalidStamp,
+          ],
+          ...[-1, NaN, Infinity, null].map((value) => [
+            (o) => {
+              o.outcome.completedMonotonicMs = value;
+            },
+            invalidStamp,
+          ]),
+          [
+            (o) => {
+              o.reconciled.completedMonotonicMs = 20;
+            },
+            /Stamped disk barrier reconciliation/,
+          ],
+          [
+            (o) => {
+              o.reconciled.receipt = { ...o.reconciled.receipt, commitId: randomUUID() };
+            },
+            /Barrier reconciliation differs from disk receipt/,
+          ],
+          [
+            (o) => {
+              o.outcome.extra = true;
+            },
+            /Unexpected stamped barrier outcome/,
+          ],
+        ]) {
+          const bad = structuredClone(evidence);
+          mutate(bad);
+          assert.throws(() => assertSemanticPause(bad), error);
+        }
+      }
       if (boundary === "after-skip") {
         const bad = structuredClone(evidence);
         bad.journal.items[0].skipReason = "made-up";

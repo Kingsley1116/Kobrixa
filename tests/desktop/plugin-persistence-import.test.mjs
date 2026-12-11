@@ -956,10 +956,23 @@ test("W12: RF5 join refuses missing groups, duplicate groups and changed source 
     trial,
     trials: [],
   }));
-  await assert.rejects(joinImportRestart([groups[0], groups[0], groups[2]]));
-  await assert.rejects(joinImportRestart(groups));
+  await assert.rejects(joinImportRestart([groups[0], groups[0], groups[2]]), {
+    code: "ERR_ASSERTION",
+    message: /publication-six[\s\S]*semantic-eight/,
+    actual: ["preferences-four", "publication-six", "publication-six"],
+    expected: ["preferences-four", "publication-six", "semantic-eight"],
+  });
+  await assert.rejects(joinImportRestart(groups), /before-publish[\s\S]*after-marker/);
   groups[0].sourceHashes = { "tests/desktop/example.ts": "b".repeat(64) };
-  await assert.rejects(joinImportRestart(groups));
+  const alteredDigest = createHash("sha256")
+    .update(JSON.stringify(Object.entries(groups[0].sourceHashes)))
+    .digest("hex");
+  await assert.rejects(joinImportRestart(groups), {
+    code: "ERR_ASSERTION",
+    message: new RegExp(alteredDigest + "[\\s\\S]*" + sourceIdentity),
+    actual: alteredDigest,
+    expected: sourceIdentity,
+  });
 });
 test("W12: restart observer forwards real results and records unresolved publications", async () => {
   const { observeImportRestart } = await import("./plugin-persistence-import.ts");

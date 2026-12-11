@@ -30,7 +30,11 @@ import {
   recoveryId,
   cutWriter,
 } from "./support/recovery-publication-profile.js";
-import { checkpointRecoveryId, type StoredRecovery } from "./engine-port.js";
+import {
+  checkpointRecoveryId,
+  type PersistenceEvidencePort,
+  type StoredRecovery,
+} from "./engine-port.js";
 import type { AtomicStore } from "./atomic-store.js";
 const roots: string[] = [],
   stores: AtomicStore[] = [];
@@ -163,7 +167,7 @@ it("projects the strict envelope within both ceilings for adjacent clock samples
   expect(result.state).toBe("uncertain");
   expect((await document(store, row.id)).head).toEqual(before);
 });
-function host(store: AtomicStore, save: (row: StoredRecovery) => Promise<void>) {
+function host(store: AtomicStore, save: PersistenceEvidencePort["saveRecovery"]) {
   // Only the evidence port is used during retain/restore.
   return createPersistenceRecovery({
     now: () => 0,

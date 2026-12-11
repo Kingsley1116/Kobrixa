@@ -85,7 +85,7 @@ function backendFixture() {
       async publish(ticket) {
         calls.push(ticket.id);
         durable = JSON.parse(buffers.get(ticket.id).toString());
-        return structuredClone(outcome);
+        return { ...structuredClone(outcome), completedMonotonicMs: 20 };
       },
     },
     imports: {
@@ -112,6 +112,61 @@ function backendFixture() {
       return backend.engine.publish(d.ticket);
     },
   };
+}
+function checkPublicationMutations(observation, transition, verify) {
+  const invalidStamp = /Invalid preference completion stamp/;
+  const mutations = [
+    [
+      (e) => {
+        delete e.outcome.completedMonotonicMs;
+      },
+      invalidStamp,
+    ],
+    ...[-1, NaN, Infinity, null].map((value) => [
+      (e) => {
+        e.outcome.completedMonotonicMs = value;
+      },
+      invalidStamp,
+    ]),
+    [
+      (e) => {
+        e.reconciled.completedMonotonicMs = 20;
+      },
+      /Stamped disk preference reconciliation/,
+    ],
+    [
+      (e) => {
+        e.reconciled.receipt = { ...e.reconciled.receipt, commitId: randomUUID() };
+      },
+      /Preference reconciliation differs from disk receipt/,
+    ],
+    [
+      (e) => {
+        delete e.published;
+      },
+      /Missing raw preference publish reply/,
+    ],
+    [
+      (e) => {
+        e.published.completedMonotonicMs++;
+      },
+      /Preference publish differs from outcome/,
+    ],
+    [
+      (e) => {
+        e.outcome.extra = true;
+      },
+      /Unexpected stamped preference outcome/,
+    ],
+  ];
+  for (const [mutate, error] of mutations) {
+    const bad = structuredClone(observation);
+    const e = transition(bad);
+    // Alter one evidence field independently even when the producer returned the same object.
+    e.published = structuredClone(e.published);
+    mutate(e);
+    assert.throws(() => verify(bad), error);
+  }
 }
 for (const cut of PREFERENCE_CUTS)
   test(`actual forwarding ${cut}: challenge excluded, exact durable transition`, async () => {
@@ -147,7 +202,50 @@ for (const cut of PREFERENCE_CUTS)
       mutate(bad);
       assert.throws(() => assertPreferenceTransition(bad));
     }
+    if (cut.startsWith("after"))
+      checkPublicationMutations(observed, (e) => e, assertPreferenceTransition);
     stop();
+  });
+for (const stamped of [false, true])
+  test(`after unknown publish accepts exact ${stamped ? "live" : "disk"} fallback`, async () => {
+    const d = documents(),
+      f = backendFixture();
+    await f.write(d.issued);
+    const publish = f.backend.engine.publish;
+    f.backend.engine.publish = async (ticket) => {
+      await publish(ticket);
+      return { disposition: "unknown" };
+    };
+    let reconciles = 0;
+    f.backend.imports.reconcile = async () =>
+      ++reconciles === 1 && stamped
+        ? { ...f.outcome, completedMonotonicMs: 30 }
+        : structuredClone(f.outcome);
+    let observed;
+    armPreferenceCut({
+      backend: f.backend,
+      cut: "after-raw",
+      pause: async (e) => {
+        observed = e;
+        throw Error("captured fallback");
+      },
+    });
+    await assert.rejects(() => f.write(d.raw), /captured fallback/);
+    assert.equal(reconciles, 2);
+    assert.deepEqual(observed.published, { disposition: "unknown" });
+    assert.deepEqual(
+      observed.outcome,
+      stamped ? { ...f.outcome, completedMonotonicMs: 30 } : f.outcome,
+    );
+    assert.throws(
+      () =>
+        assertPreferenceTransition({ ...observed, published: { ...observed.published, extra: 1 } }),
+      /Unexpected raw preference publish reply/,
+    );
+    assert.throws(
+      () => assertPreferenceTransition({ ...observed, outcome: { ...observed.outcome, extra: 1 } }),
+      stamped ? /Unexpected stamped preference outcome/ : /Unexpected disk preference outcome/,
+    );
   });
 test("after publication unknown cannot become a claimed commit", async () => {
   const d = documents(),
@@ -574,13 +672,17 @@ async function phaseEvidence(cut, phase = "reopen1") {
   const document = cut.endsWith("raw") ? source.raw : source.consumed;
   const previous = cut.endsWith("raw") ? source.issued : source.raw;
   const after = cut.startsWith("after");
-  const outcome = after ? { disposition: "committed", receipt: { commitId: randomUUID() } } : null;
+  const reconciled = after
+    ? { disposition: "committed", receipt: { commitId: randomUUID() } }
+    : null;
+  const outcome = after ? { ...reconciled, completedMonotonicMs: 20 } : null;
   const transition = {
     cut,
     document,
     previous,
     outcome,
-    reconciled: outcome,
+    ...(after && { published: structuredClone(outcome) }),
+    reconciled,
     readback: after ? document : previous,
   };
   const file = fileEvidence(f.o.hostEpoch, phase);
@@ -658,6 +760,8 @@ for (const cut of PREFERENCE_CUTS)
     const { assertPreferencePhase } = await import("./import-preferences.ts");
     const o = await phaseEvidence(cut);
     assertPreferencePhase(o);
+    if (cut.startsWith("after"))
+      checkPublicationMutations(o, (v) => v.prior.transition, assertPreferencePhase);
     for (const mutate of [
       (v) =>
         (v.preferences.documents.find((r) => r.document.raw).document.raw.entries[0].raw = "wrong"),

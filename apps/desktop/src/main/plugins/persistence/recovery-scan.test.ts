@@ -408,7 +408,9 @@ it("pre-head import restart preserves unpublished evidence, reconciles not commi
     const reopened = new AtomicStore(f.nextFs);
     await reopened.initialize();
     expect((await reopened.list(f.nextOwner, { limit: 64 })).entries).toHaveLength(1);
-    expect(await reopened.reconcileImport(f.planned)).toEqual(committed);
+    const { completedMonotonicMs, ...historical } = committed;
+    expect(completedMonotonicMs).toBe(0);
+    expect(await reopened.reconcileImport(f.planned)).toStrictEqual(historical);
     await reopened.dispose();
   } finally {
     await rm(f.root, { recursive: true, force: true });
@@ -2703,8 +2705,10 @@ it.each(["journal", "record"] as const)(
         if (point === "before-publish") await snapshot("before-publish");
         return fault(point);
       };
-      const published = await writer.publish(ticket);
+      const { completedMonotonicMs, ...published } = await writer.publish(ticket);
       expect(published.disposition).toBe("committed");
+      expect(Number.isFinite(completedMonotonicMs)).toBe(true);
+      expect(completedMonotonicMs).toBeGreaterThanOrEqual(0);
       await writer.dispose();
       for (const cut of [
         "before-publish",
@@ -2720,7 +2724,7 @@ it.each(["journal", "record"] as const)(
             }),
           );
           await reader.initialize();
-          expect(await reader.reconcileImport(ticket)).toEqual(
+          expect(await reader.reconcileImport(ticket)).toStrictEqual(
             cut === "after-head" ? published : { disposition: "not-committed" },
           );
           await reader.dispose();

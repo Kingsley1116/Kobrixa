@@ -149,6 +149,17 @@ const corruptions = {
   "wrong committed receipt": (o) => {
     o.reconciliation.result.receipt.commitId = id(99);
   },
+  "completion stamp missing": (o) => {
+    delete o.reconciliation.result.completedMonotonicMs;
+  },
+  ...Object.fromEntries(
+    [-1, NaN, Infinity, null, "1"].map((value) => [
+      "completion stamp invalid " + String(value),
+      (o) => {
+        o.reconciliation.result.completedMonotonicMs = value;
+      },
+    ]),
+  ),
   "generation unchanged": (o) => {
     o.generation.next.generation = o.owner.generation;
   },
@@ -220,8 +231,11 @@ for (const [name, change] of Object.entries(corruptions))
   test(`unknown proof rejects ${name}`, () => {
     const o = specimen();
     change(o);
-    assert.throws(() => assertUnknownObservation(o));
-    assert.throws(() => assertUnknownEvidence({ ...evidence(), unknown: o }));
+    const expected = name.startsWith("completion stamp ")
+      ? /Invalid reconciliation completion stamp/
+      : undefined;
+    assert.throws(() => assertUnknownObservation(o), expected);
+    assert.throws(() => assertUnknownEvidence({ ...evidence(), unknown: o }), expected);
   });
 
 test("every summary field is independently bound outside the producer checker", () => {

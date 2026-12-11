@@ -260,7 +260,13 @@ export function assertUnknownObservation(o: UnknownObservation): void {
     assert.deepEqual(call.result.value.receipt, json(o.disk.head).receipt);
   }
   assert.deepEqual(o.reconciliation.ticket, o.ticket);
+  const stamp = o.reconciliation.result.completedMonotonicMs;
+  assert.ok(
+    typeof stamp === "number" && Number.isFinite(stamp) && stamp >= 0,
+    "Invalid reconciliation completion stamp",
+  );
   assert.deepEqual(o.reconciliation.result, {
+    completedMonotonicMs: stamp,
     disposition: "committed",
     receipt: json(o.disk.head).receipt,
   });

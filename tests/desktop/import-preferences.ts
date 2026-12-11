@@ -103,14 +103,15 @@ export function armPreferenceCut(input: {
     const previousBytes = await backend.evidence.auxiliary(ticket.owner, "import", key);
     assert.ok(previousBytes);
     const previous = nonceDocument(JSON.parse(Buffer.from(previousBytes).toString("utf8")));
-    let outcome = null,
+    let published = null,
+      outcome = null,
       reconciled = null;
     if (cut.startsWith("after")) {
-      outcome = await publish.call(backend.engine, ticket);
-      if (outcome.disposition === "unknown") outcome = await backend.imports.reconcile(ticket);
+      published = await publish.call(backend.engine, ticket);
+      outcome =
+        published.disposition === "unknown" ? await backend.imports.reconcile(ticket) : published;
       assert.equal(outcome.disposition, "committed");
       reconciled = await backend.imports.reconcile(ticket);
-      assert.deepEqual(reconciled, outcome);
     }
     const readbackBytes = await backend.evidence.auxiliary(ticket.owner, "import", key);
     assert.ok(readbackBytes);
@@ -118,6 +119,7 @@ export function armPreferenceCut(input: {
       cut,
       document,
       previous,
+      ...(published && { published }),
       outcome,
       reconciled,
       readback: nonceDocument(JSON.parse(Buffer.from(readbackBytes).toString("utf8"))),
@@ -154,7 +156,39 @@ export function assertPreferenceTransition(e: Wire) {
   } else {
     assert.equal(e.outcome.disposition, "committed");
     assert.ok(e.outcome.receipt);
-    assert.deepEqual(e.reconciled, e.outcome);
+    assert.ok(e.published, "Missing raw preference publish reply");
+    assert.equal(
+      Object.hasOwn(e.reconciled, "completedMonotonicMs"),
+      false,
+      "Stamped disk preference reconciliation",
+    );
+    assert.deepEqual(
+      e.reconciled,
+      { disposition: "committed", receipt: e.outcome.receipt },
+      "Preference reconciliation differs from disk receipt",
+    );
+    const live = e.published.disposition === "committed";
+    if (!live)
+      assert.deepEqual(
+        e.published,
+        { disposition: "unknown" },
+        "Unexpected raw preference publish reply",
+      );
+    if (live || Object.hasOwn(e.outcome, "completedMonotonicMs")) {
+      const stamp = e.outcome.completedMonotonicMs;
+      assert.ok(
+        typeof stamp === "number" && Number.isFinite(stamp) && stamp >= 0,
+        "Invalid preference completion stamp",
+      );
+      assert.deepEqual(
+        e.outcome,
+        { ...e.reconciled, completedMonotonicMs: stamp },
+        "Unexpected stamped preference outcome",
+      );
+    } else {
+      assert.deepEqual(e.outcome, e.reconciled, "Unexpected disk preference outcome");
+    }
+    if (live) assert.deepEqual(e.published, e.outcome, "Preference publish differs from outcome");
     assert.deepEqual(e.readback, d);
   }
 }

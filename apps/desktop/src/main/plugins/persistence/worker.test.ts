@@ -3704,10 +3704,8 @@ it.each(["node-performance", "hrtime", "undeclared"] as const)(
       expect(published.disposition).toBe("committed");
       expect(published.completedMonotonicMs).toBeGreaterThanOrEqual(before);
       expect(published.completedMonotonicMs).toBeLessThanOrEqual(now());
-      if (kind === "undeclared") {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        expect(await backend.engine.reconcile(t)).toEqual(published);
-      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(await backend.engine.reconcile(t)).toEqual(published);
       let release!: () => void;
       const released = new Promise<void>((resolve) => {
         release = resolve;
@@ -3747,3 +3745,26 @@ it.each(["node-performance", "hrtime", "undeclared"] as const)(
     }
   },
 );
+
+it("confirms publication before releasing a held receipt-send reply", async () => {
+  const env = await launch(path.join(directory, randomUUID()));
+  try {
+    const bytes = Buffer.from("held reply");
+    const t = make(ownerFor(env.profile.hostEpoch), bytes);
+    await stage(env.backend, t, bytes);
+    env.control.arm("receipt-send", "pause");
+    const reached = env.control.reached("receipt-send");
+    const publication = env.backend.engine.publish(t);
+    await reached;
+    const held = env.backend.now!();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    env.control.release("receipt-send");
+    const outcome = await publication;
+    expect(outcome.disposition).toBe("committed");
+    expect(outcome.completedMonotonicMs).toBeGreaterThanOrEqual(0);
+    expect(outcome.completedMonotonicMs).toBeLessThanOrEqual(held);
+  } finally {
+    env.control.release("receipt-send");
+    await env.backend.dispose();
+  }
+});

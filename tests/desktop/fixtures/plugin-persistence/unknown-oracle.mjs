@@ -243,7 +243,7 @@ export function unknownOracle() {
     traces: { seed, unknown, probe: clone(unknown), reconciled: clone(unknown), final: finalTrace },
     reconciliation: {
       ticket: clone(ticket),
-      result: { disposition: "committed", receipt: head.receipt },
+      result: { disposition: "committed", receipt: head.receipt, completedMonotonicMs: 20 },
     },
     generation: {
       old: clone(owner),

@@ -296,7 +296,26 @@ export function assertSemanticPause(o: Wire) {
     } else {
       assert.deepEqual(o.barrierReadback, o.barrierDocument);
       assert.equal(o.outcome.disposition, "committed");
-      assert.deepEqual(o.reconciled, o.outcome);
+      const stamp = o.outcome.completedMonotonicMs;
+      assert.ok(
+        typeof stamp === "number" && Number.isFinite(stamp) && stamp >= 0,
+        "Invalid barrier completion stamp",
+      );
+      assert.equal(
+        Object.hasOwn(o.reconciled, "completedMonotonicMs"),
+        false,
+        "Stamped disk barrier reconciliation",
+      );
+      assert.deepEqual(
+        o.reconciled,
+        { disposition: "committed", receipt: o.outcome.receipt },
+        "Barrier reconciliation differs from disk receipt",
+      );
+      assert.deepEqual(
+        o.outcome,
+        { ...o.reconciled, completedMonotonicMs: stamp },
+        "Unexpected stamped barrier outcome",
+      );
     }
   } else {
     assertPlan(o.plan, o.identity);
