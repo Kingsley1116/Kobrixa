@@ -123,6 +123,35 @@ export async function buildLabLoad(directory) {
     plugins: [
       {
         name: "actual-lab-generic-shell",
+        // Extend only this test shell's observation port. Read the installed cache
+        // belonging to the panel; a completed IPC page may still be uninstalled.
+        async load(id) {
+          if (
+            id !== vite.normalizePath(path.join(root, "tests/desktop/sensor-lab-load-renderer.tsx"))
+          )
+            return;
+          const code = await readFile(id, "utf8");
+          return (
+            code +
+            `
+            window.labLoad.installed = (captureMaximum) => {
+              const entry = owner.session.catalog.getSnapshot().entries.find(e =>
+                e.kind === "panel" && e.id === "kobrixa.sensor-lab.panel");
+              const record = entry && owner.session.record(entry);
+              const store = record?.datasets;
+              if (!store) return null;
+              const panel = record.state.getSnapshot().snapshot;
+              return {
+                binding: panel.binding, presentation: store.getSnapshot().presentation,
+                revisions: Object.fromEntries(["history","chart0","chart1","chart2","chart3"]
+                  .map(id => [id, store.revision(id)])),
+                history: store.dataset("history")?.entries,
+                chartSizes: [0,1,2,3].map(i => store.dataset("chart"+i)?.entries.length),
+                ...(captureMaximum ? {maximum:window.labLoad.inspect()} : {})
+              };
+            };`
+          );
+        },
         generateBundle() {
           for (const id of this.getModuleIds()) {
             if (id.startsWith("/") && !id.includes("/node_modules/")) {
@@ -212,6 +241,287 @@ export function percentile(samples, fraction) {
   );
   return [...samples].sort((a, b) => a - b)[Math.ceil(samples.length * fraction) - 1];
 }
+// Both the seeded originals and the selected fake sensor use identity calibration.
+// Live cursor truth includes missing/error frames, even when the chart omits them.
+export function verifyCursorReply(time, output, input) {
+  assert.ok(Number.isFinite(time), "finite cursor time");
+  const i = Math.min(3599, Math.max(0, Math.floor(time / 500 + 0.5)));
+  let nearest;
+  for (const frame of input.frames ?? [])
+    if (!nearest || Math.abs(frame.time - time) <= Math.abs(nearest.time - time)) nearest = frame;
+  for (let channel = 0; channel < 4; channel++) {
+    const fixture = i === 1800 ? null : ((i % 101) - 50) * (channel + 1);
+    const primary = input.originalSelected
+      ? fixture
+      : channel === 0 && nearest && Math.abs(nearest.time - time) <= 1500
+        ? nearest.raw
+        : null;
+    for (const [prefix, expected] of [
+      [`c${channel}`, primary],
+      [`c${channel}comparison`, input.comparison ? fixture : null],
+    ]) {
+      assert.equal(output[prefix + "raw"], expected, "Raw cursor truth: " + prefix);
+      assert.equal(output[prefix + "value"], expected, "Calibrated cursor truth: " + prefix);
+    }
+  }
+}
+
+function liveCursorFrames(source, livePreview, header) {
+  const end = header.timeDomain[1],
+    n = header.series[0].fullPointCount;
+  let frames = [];
+  if (source.length) {
+    const last = source.findLastIndex((f) => f.time <= end);
+    const prefix = source.slice(0, last + 1);
+    frames = livePreview ? prefix.filter((f) => f.time >= end - 60000).slice(-240) : prefix;
+    // With the initial 1000 ms display floor, later samples can be
+    // inside the same domain. Match the original snapshot's point count.
+    if (end === 1000) {
+      const finite = frames.map((frame, i) => (frame.raw === null ? -1 : i)).filter((i) => i >= 0);
+      if (finite.length > n) frames = frames.slice(0, finite[n]);
+    }
+  }
+  assert.equal(
+    frames.filter((f) => f.raw !== null).length,
+    n,
+    "live publication matches original samples",
+  );
+  assert.equal(Math.max(1000, frames.at(-1)?.time ?? 0), end, "live publication time domain");
+  return frames;
+}
+
+function cursorSample(frame, channel, origin, fresh = true) {
+  const reading = frame.values.find((v) => v.channelId === channel);
+  assert.ok(reading, "telemetry contains the selected W15 channel");
+  return {
+    time: frame.elapsedMs - origin,
+    raw: fresh && frame.status === "ok" ? reading.value : null,
+  };
+}
+
+export function verifyCursors(report) {
+  const c = report.checkpoints;
+  const history = new Map(c.historyRows.map((row) => [row.key, row]));
+  const publications = new Map(),
+    pending = new Map();
+  const key = (binding, presentation) =>
+    JSON.stringify([
+      binding.hostEpoch,
+      binding.processEpoch,
+      binding.generation,
+      binding.uiResourceGeneration,
+      binding.panelInstance,
+      binding.contributionId,
+      binding.kind,
+      presentation,
+    ]);
+  let recording,
+    preview = [],
+    previewOrigin,
+    previewSequence = -1,
+    livePreview = true;
+  let primary, comparison;
+  const counts = { total: 0, steadyMaximum: 0, maximum: 0, singleOriginal: 0, live: 0 };
+  const methods = new Set([
+    "command/invoke",
+    "devices/read",
+    "devices/recording/reserve",
+    "devices/recording/read",
+    "ui/dataBegin",
+    "ui/dataCommit",
+    "ui/patch",
+  ]);
+  const transfers = new Map();
+  for (const row of report.wire) {
+    const msg = row.message;
+    if (msg.method) {
+      if (methods.has(msg.method)) {
+        assert.ok(!pending.has(row.direction + msg.id), "duplicate pending wire request");
+        pending.set(row.direction + msg.id, row);
+      }
+      continue;
+    }
+    const requestKey = (row.direction === "plugin-host" ? "host-plugin" : "plugin-host") + msg.id;
+    const request = pending.get(requestKey);
+    if (!request) continue;
+    pending.delete(requestKey);
+    const { method, params } = request.message;
+    const cursor = method === "command/invoke" && params.command === pluginId + ".cursor";
+    if (cursor) assert.equal(msg.result?.ok, true, "Successful cursor reply");
+    if (!msg.result?.ok) continue;
+    const value = msg.result.value;
+    if (method === "devices/recording/reserve") {
+      const { reservation, firstFrame } = value;
+      assert.equal(reservation.channels.length, 1, "W15 selects one live channel");
+      recording = {
+        id: reservation.reservationId,
+        origin: firstFrame.elapsedMs,
+        last: firstFrame.sequence,
+        channel: reservation.channels[0].channelId,
+        frames: [],
+      };
+      recording.frames.push(cursorSample(firstFrame, recording.channel, recording.origin));
+    } else if (method === "devices/recording/read" && params.reservationId === recording?.id) {
+      for (const f of value.frames) {
+        if (f.sequence <= params.afterSequence || f.sequence <= recording.last) continue;
+        recording.last = f.sequence;
+        recording.frames.push(cursorSample(f, recording.channel, recording.origin));
+      }
+    } else if (
+      method === "devices/read" &&
+      params.freshness === "cached" &&
+      value.frame &&
+      value.frame.sequence > previewSequence
+    ) {
+      const f = value.frame;
+      assert.equal(params.channelIds.length, 1, "W15 preview channel");
+      if (
+        previewOrigin === undefined ||
+        f.elapsedMs - previewOrigin - (preview.at(-1)?.time ?? 0) > 60000
+      ) {
+        previewOrigin = f.elapsedMs;
+        preview = [];
+      }
+      previewSequence = f.sequence;
+      const fresh =
+        value.status === "fresh" && value.ageMs !== null && value.ageMs >= 0 && value.ageMs <= 2500;
+      preview.push(cursorSample(f, params.channelIds[0], previewOrigin, fresh));
+    } else if (method === "ui/dataBegin" && /^chart[0-3]$/.test(params.dataset)) {
+      const id = key(params.binding, params.presentation);
+      if (params.dataset === "chart0") {
+        const originalSelected = !!primary;
+        assert.equal(
+          params.header.view,
+          originalSelected ? "full" : "recent60s",
+          "chart view matches selected source",
+        );
+        // Capture source evidence at publication, not at the later cursor reply.
+        // A broker read may already have arrived while this batch was being built.
+        let frames = [];
+        if (!originalSelected) {
+          frames = liveCursorFrames(
+            livePreview ? preview : (recording?.frames ?? []),
+            livePreview,
+            params.header,
+          );
+        }
+        publications.set(id, {
+          originalSelected,
+          comparison: !!comparison,
+          frames,
+          domain: params.header.timeDomain,
+          committed: new Set(),
+        });
+      }
+      const input = publications.get(id);
+      assert.ok(input, "original chart presentation");
+      const channel = Number(params.dataset.at(-1));
+      if (input.originalSelected) {
+        assert.deepEqual(params.header.timeDomain, [0, 1799500]);
+        assert.deepEqual(
+          params.header.series.map((s) => s.fullPointCount),
+          [3599, input.comparison ? 3599 : 0],
+        );
+      } else if (channel !== 0)
+        assert.deepEqual(
+          params.header.series.map((s) => s.fullPointCount),
+          [0, 0],
+        );
+      transfers.set(value.transfer, {
+        input,
+        dataset: params.dataset,
+        key: id,
+        presentation: params.presentation,
+      });
+    } else if (method === "ui/dataCommit" && transfers.has(params.transfer)) {
+      const publication = transfers.get(params.transfer);
+      assert.equal(value.presentation, publication.presentation);
+      assert.equal(params.dataset, publication.dataset);
+      assert.equal(
+        key(params.binding, value.presentation),
+        publication.key,
+        "chart commit binding",
+      );
+      publication.input.committed.add(params.dataset);
+      transfers.delete(params.transfer);
+    } else if (
+      method === "ui/patch" &&
+      params.binding.kind === "panel" &&
+      params.set?.["presentation-published"]
+    ) {
+      const input = publications.get(key(params.binding, params.set.presentation));
+      assert.equal(input?.committed.size, 4, "complete chart publication before scalar patch");
+      input.published = row.sequence;
+    } else if (method === "command/invoke") {
+      const name = params.command;
+      if (name === pluginId + ".start" || name === pluginId + ".live") {
+        primary = comparison = undefined;
+        livePreview = name.endsWith(".live");
+      } else if (name === pluginId + ".view-record" || name === pluginId + ".compare-record") {
+        const original = history.get(params.arguments.key);
+        assert.ok(
+          original?.cells.some((cell) => cell.includes("W15 maximum")),
+          "cursor source is a seeded original",
+        );
+        assert.equal(original.version, params.arguments.revision);
+        if (name.endsWith(".view-record")) {
+          primary = original;
+          comparison = undefined;
+        } else {
+          assert.ok(primary);
+          assert.notEqual(primary.key, original.key, "comparison selects a distinct original");
+          comparison = original;
+        }
+      } else if (cursor) {
+        const input = publications.get(key(params.context.binding, params.arguments.presentation));
+        assert.equal(
+          input?.committed.size,
+          4,
+          "four committed charts for cursor binding/presentation",
+        );
+        assert.ok(
+          input.published < request.sequence,
+          "cursor must follow its published presentation",
+        );
+        assert.ok(
+          params.arguments.time >= input.domain[0] && params.arguments.time <= input.domain[1],
+          "cursor within its presentation domain",
+        );
+        verifyCursorReply(params.arguments.time, value.output, input);
+        // At the 1 s display floor a trailing missing sample may not affect
+        // the header. Require the same answer for the earliest possible cut.
+        if (
+          !input.originalSelected &&
+          input.frames.at(-1)?.time <= 1000 &&
+          input.frames.at(-1)?.raw === null
+        ) {
+          const lastValue = input.frames.findLastIndex((f) => f.raw !== null);
+          verifyCursorReply(params.arguments.time, value.output, {
+            frames: input.frames.slice(0, lastValue + 1),
+          });
+        }
+        counts.total++;
+        if (input.originalSelected && input.comparison) counts.maximum++;
+        else if (input.originalSelected) counts.singleOriginal++;
+        else counts.live++;
+        if (request.at >= c.steadyStart && request.at <= c.steadyEnd) {
+          assert.ok(
+            input.originalSelected && input.comparison,
+            "steady cursor must use both maximum originals",
+          );
+          counts.steadyMaximum++;
+        }
+      }
+    }
+  }
+  assert.ok(
+    ![...pending.values()].some((r) => r.message.params.command === pluginId + ".cursor"),
+    "Missing cursor response",
+  );
+  assert.ok(counts.maximum >= 20, "Original maximum cursor RPC observations");
+  return counts;
+}
+
 export function verifyLoad(report) {
   assert.equal(report.schema, 1);
   assert.equal(report.stage, "complete");
@@ -236,7 +546,11 @@ export function verifyLoad(report) {
             !r.message.method,
         );
         assert.ok(response, `Missing response ${method}`);
-        return { params: request.message.params, result: response.message.result };
+        return {
+          params: request.message.params,
+          result: response.message.result,
+          repliedAt: response.at,
+        };
       });
   let saved3600 = false;
   for (const begin of pairs("storage/beginWrite").filter(
@@ -268,33 +582,7 @@ export function verifyLoad(report) {
     saved3600 = true;
   }
   assert.ok(saved3600, "3600 original frames committed as final bytes");
-  const cursors = report.wire.filter(
-    (r) =>
-      r.direction === "host-plugin" &&
-      r.message.method === "command/invoke" &&
-      r.message.params.command === `${pluginId}.cursor`,
-  );
-  assert.ok(cursors.length >= 20, "Original cursor RPC observations");
-  for (const request of cursors) {
-    const response = report.wire.find(
-      (r) =>
-        r.sequence > request.sequence &&
-        r.direction === "plugin-host" &&
-        r.message.id === request.message.id &&
-        !r.message.method,
-    );
-    assert.equal(response?.message.result.ok, true);
-    const time = request.message.params.arguments.time;
-    // Nearest original frame, ties go to the later frame; null at the gap.
-    const i = Math.min(3599, Math.max(0, Math.floor(time / 500 + 0.5)));
-    for (let channel = 0; channel < 4; channel++)
-      for (const prefix of [`c${channel}`, `c${channel}comparison`])
-        assert.equal(
-          response.message.result.value.output[`${prefix}raw`],
-          i === 1800 ? null : ((i % 101) - 50) * (channel + 1),
-          "Raw cursor truth",
-        );
-  }
+  verifyCursors(report);
   for (const row of report.wire) {
     if (row.message.method?.startsWith("ui/data"))
       assert.ok(
@@ -317,27 +605,60 @@ export function verifyLoad(report) {
       r.args[0].actionId === "stop",
   );
   assert.equal(stops.length, 20, "Twenty independent loaded Stop observations");
-  const dispatch = stops.map((row) => {
+  const registrations = pairs("storage/registerCheckpoint").filter((r) => r.result.ok);
+  const commits = pairs("storage/commitWrite").filter((r) => r.result.ok);
+  const stoppedReservations = new Set();
+  const dispatch = stops.map((row, index) => {
     const input = report.native
       .filter((e) => e.type === "pointerdown" && e.isTrusted && e.status && e.at <= row.at)
       .at(-1);
     assert.ok(input, "Trusted Stop input");
     assert.equal(row.result.ok, true);
+    const registered = registrations.findLast((r) => r.repliedAt <= input.at);
+    assert.ok(registered, "registered checkpoint at Stop");
+    const { id, reservation } = registered.params;
+    assert.ok(!stoppedReservations.has(reservation), "fresh reservation for each Stop");
+    stoppedReservations.add(reservation);
+    const nextStop = stops[index + 1]?.at ?? Infinity;
     const release = report.brokerCalls.find(
-      (r) => r.method === "devices/recording/release" && r.at >= row.at,
+      (r) =>
+        r.method === "devices/recording/release" &&
+        r.at >= row.at &&
+        r.at < nextStop &&
+        r.params.reservationId === reservation,
     );
-    assert.ok(release, "Real broker release dispatch");
+    assert.ok(release?.result?.ok, "Real broker release dispatch for the stopped reservation");
+    const drain = report.drains.find(
+      (d) =>
+        d.at >= release.at &&
+        d.at < nextStop &&
+        d.offer.reason === "reservation-ended" &&
+        d.offer.checkpoints.some(
+          (cp) =>
+            cp.checkpoint === registered.result.value.checkpoint &&
+            cp.record.id === id &&
+            cp.reservationEnd?.reservationId === reservation,
+        ),
+    );
+    assert.equal(drain?.report?.state, "saved", "saved drain for the stopped reservation");
+    assert.equal(drain.report.blocker, false);
+    const final = commits.find(
+      (r) =>
+        r.params.drainToken === drain.offer.token &&
+        r.result.value.record.id === id &&
+        r.result.value.record.checkpoint === "final",
+    );
+    assert.ok(final, "final commit for the matched drain");
+    assert.ok(
+      drain.report.records.some(
+        (r) => r.id === id && r.final && r.committedRevision === final.result.value.record.revision,
+      ),
+      "drain attests the committed final revision",
+    );
     return release.at - input.at;
   });
   assert.ok(percentile(dispatch, 0.95) <= 100, "Stop dispatch p95 <=100ms (not physical stop)");
-  assert.ok(c.memory.length >= 20, "Retained process/cache observations");
-  for (const sample of c.memory) {
-    assert.ok(sample.main.heapUsed > 0 && sample.main.rss > 0);
-    assert.ok(sample.processes.some((p) => p.type === "Tab" && p.memory.workingSetSize > 0));
-    assert.ok(sample.bridge.queuedBytes <= 256 * 1024);
-    assert.ok(sample.bridge.pendingInvocations <= 4);
-    verifyMaximum(sample.renderer);
-  }
+  verifyMemory(c.memory);
   verifyMaximum(c.maximum);
   for (const counters of [report.cleanup.bridge, report.cleanup.worker])
     for (const value of Object.values(counters))
@@ -352,6 +673,16 @@ export function verifyLoad(report) {
     cursorP95: percentile(m.cursor, 0.95),
     stopDispatchP95: percentile(dispatch, 0.95),
   };
+}
+export function verifyMemory(samples) {
+  assert.ok(samples.length >= 20, "Retained process/cache observations");
+  for (const sample of samples) {
+    assert.ok(sample.main.heapUsed > 0 && sample.main.rss > 0);
+    assert.ok(sample.processes.some((p) => p.type === "Tab" && p.memory.workingSetSize > 0));
+    assert.ok(sample.bridge.queuedBytes <= 256 * 1024);
+    assert.ok(sample.bridge.pendingInvocations <= 4);
+    verifyMaximum(sample.renderer);
+  }
 }
 export function verifyLatencies(m) {
   for (const [name, limit] of [

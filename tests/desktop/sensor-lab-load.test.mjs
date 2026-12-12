@@ -4,6 +4,7 @@ import {
   maximumOriginals,
   percentile,
   verifyMaximum,
+  verifyCursorReply,
   verifyLatencies,
   verifyLoad,
   verifyDirectory,
@@ -46,6 +47,37 @@ test("maximum validator rejects absent charts, bytes over cap, and reduced count
   assert.throws(() => verifyMaximum({ charts, cacheBytes: 524289, datasets: 4 }), /cap/);
   assert.throws(() => verifyMaximum({ charts, cacheBytes: 0, datasets: 9 }));
   assert.throws(() => verifyMaximum({ charts, cacheBytes: 0, datasets: 4 }), /Maximum legal/);
+});
+// The fake sensor's live values differ from the seeded maximum-record waveform.
+const liveFrames = [
+  { time: 0, raw: 3 },
+  { time: 500, raw: 42 },
+  { time: 1000, raw: null },
+];
+function liveOutput(primary) {
+  const output = {};
+  for (let i = 0; i < 4; i++) {
+    for (const suffix of ["raw", "value", "comparisonraw", "comparisonvalue"])
+      output[`c${i}${suffix}`] = null;
+  }
+  output.c0raw = output.c0value = primary;
+  return output;
+}
+test("live cursor uses original samples, including a later tie and a missing frame", () => {
+  verifyCursorReply(250, liveOutput(42), { frames: liveFrames });
+  verifyCursorReply(800, liveOutput(null), { frames: liveFrames });
+  verifyCursorReply(3000, liveOutput(null), { frames: liveFrames });
+});
+test("live cursor rejects a wrong primary or a reading for an absent comparison", () => {
+  assert.throws(
+    () => verifyCursorReply(250, liveOutput(-49), { frames: liveFrames }),
+    /Raw cursor truth/,
+  );
+  assert.throws(
+    () =>
+      verifyCursorReply(250, { ...liveOutput(42), c0comparisonraw: 42 }, { frames: liveFrames }),
+    /Raw cursor truth/,
+  );
 });
 test("partial or failing producer never becomes a native pass", () => {
   assert.throws(() => verifyLoad({ schema: 1, stage: "startup", failures: [] }));

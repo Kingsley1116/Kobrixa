@@ -2,9 +2,10 @@ import { persistenceClock } from "../../apps/desktop/src/main/plugins/persistenc
 import assert from "node:assert/strict";
 import path from "node:path";
 import { realpath, writeFile } from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
 import { app, BrowserWindow, ipcMain } from "electron";
 import type { DrainOffer, DrainReport, PluginLauncher } from "@kobrixa/plugin-runtime";
-import type { ResourceOwner } from "@kobrixa/plugin-protocol";
+import type { ResourceOwner, UiBinding } from "@kobrixa/plugin-protocol";
 import {
   composeDesktopMain,
   desktopUi,
@@ -62,10 +63,11 @@ type Wire = {
   message: ObjectValue;
 };
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const observationTimeout = 15_000;
 async function until<T>(
   check: () => T | Promise<T>,
   label: string,
-  timeout = 15_000,
+  timeout = observationTimeout,
 ): Promise<NonNullable<T>> {
   const deadline = performance.now() + timeout;
   for (;;) {
@@ -151,9 +153,12 @@ export function runNativeLabLoad(): void {
       };
     };
   }
-  function exchanges(method: string, direction: Wire["direction"] = "plugin-host") {
+  function exchanges(method: string, direction: Wire["direction"] = "plugin-host", after = 0) {
     return wire
-      .filter((row) => row.direction === direction && row.message.method === method)
+      .filter(
+        (row) =>
+          row.sequence > after && row.direction === direction && row.message.method === method,
+      )
       .flatMap((request) => {
         const response = wire.find(
           (row) =>
@@ -514,45 +519,167 @@ export function runNativeLabLoad(): void {
             `canonical draft ${key}`,
           );
         };
-        const command = async (node: string, name = node) => {
-          const before = sequence;
-          await click(`[data-ui-node="${node}"] button`);
-          await until(
+        const commandReply = async (name: string, after: number, binding: UiBinding) => {
+          const deadline = performance.now() + observationTimeout;
+          const row = await until(
             () =>
-              exchanges("command/invoke", "host-plugin").find(
-                (row) =>
-                  row.request.sequence > before &&
-                  object(row.request.message.params).command === `kobrixa.sensor-lab.${name}` &&
-                  success(row),
-              ),
-            `successful ${name}`,
+              exchanges("command/invoke", "host-plugin", after).find(({ request }) => {
+                const params = object(request.message.params);
+                return (
+                  params.command === `kobrixa.sensor-lab.${name}` &&
+                  isDeepStrictEqual(object(params.context).binding, binding)
+                );
+              }),
+            `reply to ${name}`,
           );
+          if (success(row)) return row;
+          // The SDK replies before the plugin publishes its diagnostic. Stop the
+          // action here and spend only the remaining observation budget on that patch.
+          const code = object(object(row.response.message.result).error).code;
+          const label = `${name} failed (${code})`;
+          checkpoints.commandFailure = {
+            name,
+            code,
+            binding,
+            request: row.request.sequence,
+            reply: row.response.sequence,
+            at: wall(),
+          };
+          const message = await until(
+            () => {
+              const panel = state();
+              if (!panel || !isDeepStrictEqual(panel.binding, binding))
+                throw Error(label + ": panel closed");
+              return (
+                exchanges("ui/patch", "plugin-host", row.request.sequence).find(
+                  ({ request, response }) => {
+                    const params = object(request.message.params),
+                      fields = object(params.set);
+                    return (
+                      isDeepStrictEqual(params.binding, binding) &&
+                      fields["has-error"] === true &&
+                      typeof fields.error === "string" &&
+                      fields.error.length > 0 &&
+                      panel.data.error === fields.error &&
+                      object(response.message.result).ok === true
+                    );
+                  },
+                ) && panel.data.error
+              );
+            },
+            label + ": no published panel error",
+            Math.max(0, deadline - performance.now()),
+          );
+          object(checkpoints.commandFailure).panelError = message;
+          throw Error(label + ": " + message);
         };
-        const latestPage = (dataset: string) =>
-          ipc
-            .filter(
-              (row) =>
-                row.channel === "plugins:ui:data-read" &&
-                object((row.args as unknown[])[0]).dataset === dataset &&
-                object(row.result ?? {}).ok === true,
-            )
-            .at(-1);
-        const rowAction = async (dataset: string, id: string, label: string, name: string) => {
-          const before = sequence;
+        const command = async (node: string, name = node) => {
+          const before = sequence,
+            binding = state()!.binding;
+          await click(`[data-ui-node="${node}"] button`);
+          return commandReply(name, before, binding);
+        };
+        type HistoryRow = { key: string; version: string; cells: string[] };
+        const installedAfter = async (
+          after: number,
+          expected: readonly Pick<HistoryRow, "key" | "version">[],
+          options: {
+            maximum?: boolean;
+            captureMaximum?: boolean;
+            absent?: string;
+            count?: number;
+          } = {},
+        ) =>
+          until(
+            async () => {
+              const installed = await js<{
+                binding: UiBinding;
+                presentation: number;
+                revisions: Record<string, number>;
+                history?: HistoryRow[];
+                chartSizes: number[];
+                maximum?: ObjectValue;
+              } | null>(`window.labLoad.installed(${options.captureMaximum === true})`);
+              const panel = state();
+              if (
+                !panel ||
+                !installed?.history ||
+                !isDeepStrictEqual(installed.binding, panel.binding) ||
+                installed.presentation !== panel.data.presentation ||
+                panel.data["derived-form-revision"] !== panel.formRevision ||
+                expected.some(
+                  (e) =>
+                    !installed.history!.some(
+                      (row) => row.key === e.key && row.version === e.version,
+                    ),
+                ) ||
+                (options.count !== undefined && installed.history.length !== options.count) ||
+                installed.history.some((row) => row.key === options.absent)
+              )
+                return;
+              const began = wire.find(
+                (row) =>
+                  row.sequence > after &&
+                  row.direction === "plugin-host" &&
+                  row.message.method === "ui/dataBegin" &&
+                  object(row.message.params).dataset === "chart0" &&
+                  object(row.message.params).presentation === installed.presentation &&
+                  isDeepStrictEqual(object(row.message.params).binding, panel.binding),
+              );
+              if (!began) return;
+              const ids = options.maximum
+                ? ["history", "chart0", "chart1", "chart2", "chart3"]
+                : ["history"];
+              const confirmed = exchanges("ui/dataSnapshot", "plugin-host", began.sequence).some(
+                (row) => {
+                  if (
+                    !success(row) ||
+                    !isDeepStrictEqual(object(row.request.message.params).binding, panel.binding)
+                  )
+                    return false;
+                  const metadata = accepted(row.response.message.result).datasets as ObjectValue[];
+                  return ids.every((id) =>
+                    metadata.some(
+                      (m) =>
+                        m.dataset === id &&
+                        m.presentation === installed.presentation &&
+                        m.revision === installed.revisions[id],
+                    ),
+                  );
+                },
+              );
+              if (
+                confirmed &&
+                (!options.maximum ||
+                  (installed.chartSizes.length === 4 &&
+                    installed.chartSizes.every((n) => n === 1600)))
+              )
+                return installed;
+            },
+            options.maximum
+              ? "four installed charts from the comparison publication"
+              : "refreshed history installed on the current binding",
+          );
+        const rowAction = async (
+          row: HistoryRow,
+          minimumRevision: number,
+          label: string,
+          name: string,
+        ) => {
+          const before = sequence,
+            binding = state()!.binding;
           await click(
-            `[data-ui-node="${dataset}"] button[aria-label=${JSON.stringify(`${label}: ${id}`)}]`,
+            `[data-ui-node="history"] button[aria-label=${JSON.stringify(`${label}: ${row.key}`)}]`,
           );
           if (label === "Delete") await click('[role="dialog"] button', "Delete");
-          await until(
-            () =>
-              exchanges("command/invoke", "host-plugin").some(
-                (row) =>
-                  row.request.sequence > before &&
-                  object(row.request.message.params).command === `kobrixa.sensor-lab.${name}` &&
-                  success(row),
-              ),
-            name,
+          const result = await commandReply(name, before, binding);
+          const args = object(object(result.request.message.params).arguments);
+          assert.ok(
+            typeof args.dataset === "number" && args.dataset >= minimumRevision,
+            "row command must use the installed history revision or a newer one",
           );
+          assert.equal(args.key, row.key);
+          assert.equal(args.revision, row.version);
           if (label === "Delete") {
             // Confirmation dispatches a command; the generic modal stays open until Close.
             // A successful plugin reply is not evidence that its backdrop is gone.
@@ -562,6 +689,57 @@ export function runNativeLabLoad(): void {
               `${name} dialog closed`,
             );
           }
+          return result.response.sequence;
+        };
+        const name = "W15 background 3600 frames";
+        const startRecording = async (reopened = false) => {
+          const named = async () =>
+            state()?.form["recording-name"] === name &&
+            (await js<boolean>(
+              `document.querySelector('[data-ui-node="recording-name"] input')?.value === ${JSON.stringify(name)}`,
+            ));
+          if (reopened || !(await named())) await edit("recording-name", name);
+          await until(named, "recording name in input and canonical form");
+          const start = await command("start");
+          const after = start.request.sequence;
+          const reserve = await until(
+            () => exchanges("devices/recording/reserve", "plugin-host", after).find(success),
+            "fresh recording reservation",
+          );
+          const value = accepted(reserve.response.message.result);
+          const reservation = object(value.reservation);
+          assert.equal(object(value.firstFrame).sequence, reservation.firstSequence);
+          const registration = await until(
+            () =>
+              exchanges(
+                "storage/registerCheckpoint",
+                "plugin-host",
+                reserve.response.sequence,
+              ).find(
+                (row) =>
+                  success(row) &&
+                  object(row.request.message.params).reservation === reservation.reservationId,
+              ),
+            "matching checkpoint registration",
+          );
+          await until(
+            () =>
+              exchanges(
+                "devices/recording/read",
+                "plugin-host",
+                registration.response.sequence,
+              ).some(
+                (row) =>
+                  success(row) &&
+                  object(row.request.message.params).reservationId === reservation.reservationId,
+              ),
+            "read from new reservation",
+          );
+          return {
+            reservationId: reservation.reservationId,
+            id: object(registration.request.message.params).id,
+            checkpoint: accepted(registration.response.message.result).checkpoint,
+          };
         };
         stage = "open";
         await click('.plugin-tools-pane [role="tabpanel"] > button', "Open");
@@ -581,17 +759,8 @@ export function runNativeLabLoad(): void {
             ),
           "select channel",
         );
-        await edit("recording-name", "W15 background 3600 frames");
         stage = "start";
-        await command("start");
-        await until(
-          () => exchanges("storage/registerCheckpoint").some(success),
-          "original registered recording checkpoint",
-        );
-        await until(
-          () => exchanges("devices/recording/read").some(success),
-          "original recording read",
-        );
+        let recording = await startRecording();
         checkpoints.started = { at: wall(), sequence, state: state() };
         stage = "background-close";
         await click('[data-close-contribution="true"]');
@@ -609,29 +778,33 @@ export function runNativeLabLoad(): void {
         await click('.plugin-tools-pane [role="tabpanel"] > button', "Open");
         await until(() => state(), "reopened panel");
         checkpoints.reopened = { at: wall(), state: state() };
-        await command("refresh");
+        const refresh = await command("refresh");
         stage = "maximum-history";
-        const history = await until(() => {
-          const page = latestPage("history");
-          if (!page) return;
-          const entries = object(accepted(page.result).chunk).entries as ObjectValue[];
-          return entries.length === 50 ? entries : undefined;
-        }, "50 visible history rows");
+        const initialPage = await installedAfter(refresh.response.sequence, [], { count: 50 });
+        const history = initialPage.history!;
         checkpoints.historyRows = history;
-        const originals = history.filter((row) =>
-          String(row.label ?? JSON.stringify(row)).includes("W15 maximum"),
-        );
-        assert.ok(originals.length >= 2, "Two original maximum recordings");
-        await rowAction("history", String(originals[0]!.key), "View", "view-record");
-        await rowAction("history", String(originals[1]!.key), "Compare", "compare-record");
-        await until(
-          () =>
-            js<boolean>(
-              "window.labLoad.inspect().charts.length === 4 && window.labLoad.inspect().charts.every(c => c.entries.length === 1600)",
-            ),
-          "four generic charts",
-        );
-        checkpoints.maximum = await js("window.labLoad.inspect()");
+        const originals = history
+          .filter((row) => row.cells.some((cell) => cell.includes("W15 maximum")))
+          .slice(0, 2);
+        assert.equal(originals.length, 2, "Two original maximum recordings");
+        assert.notEqual(originals[0]!.key, originals[1]!.key);
+        const compareOriginals = async (beforeView: typeof initialPage, captureMaximum = false) => {
+          const viewed = await rowAction(
+            originals[0]!,
+            beforeView.revisions.history!,
+            "View",
+            "view-record",
+          );
+          const beforeCompare = await installedAfter(viewed, originals);
+          const compared = await rowAction(
+            originals[1]!,
+            beforeCompare.revisions.history!,
+            "Compare",
+            "compare-record",
+          );
+          return installedAfter(compared, originals, { maximum: true, captureMaximum });
+        };
+        checkpoints.maximum = (await compareOriginals(initialPage, true)).maximum;
         stage = "steady-load";
         checkpoints.steadyStart = wall();
         await js("window.labLoad.start()");
@@ -667,33 +840,93 @@ export function runNativeLabLoad(): void {
         // Independent Stop observations, each with maximum charts mounted and a
         // fresh real reservation; release and saved drain precede the next cycle.
         for (let repeat = 0; repeat < 20; repeat++) {
-          const beforeDrain = drains.length;
+          const beforeDrain = drains.length,
+            beforeStop = sequence;
           await click("#lab-status button", "Stop recording");
-          await until(
-            () => drains.slice(beforeDrain).some((d) => d.report?.state === "saved"),
+          const final = await until(
+            () => {
+              const drain = drains
+                .slice(beforeDrain)
+                .find(
+                  (d) =>
+                    d.offer.reason === "reservation-ended" &&
+                    d.offer.checkpoints.some(
+                      (c) =>
+                        c.checkpoint === recording.checkpoint &&
+                        c.record.id === recording.id &&
+                        c.reservationEnd?.reservationId === recording.reservationId,
+                    ),
+                );
+              if (!drain?.report) return;
+              assert.equal(drain.report.state, "saved", "matched Stop must save its drain");
+              assert.equal(drain.report.blocker, false);
+              const stop = ipc.find(
+                (r) =>
+                  r.channel === "plugins:ui:interact" &&
+                  Number(r.sequence) > beforeStop &&
+                  object((r.args as unknown[])[0]).actionId === "stop",
+              );
+              if (!stop?.result) return;
+              assert.equal(object(stop.result).ok, true, "successful core Stop");
+              assert.ok(
+                brokerCalls.some(
+                  (r) =>
+                    r.method === "devices/recording/release" &&
+                    object(r.params).reservationId === recording.reservationId &&
+                    Number(r.at) >= Number(stop.at) &&
+                    Number(r.at) <= drain.at,
+                ),
+                "Stop released this reservation before its drain",
+              );
+              const saved = drain.report.records.find((r) => r.final && r.id === recording.id);
+              assert.ok(saved?.committedRevision, "saved final record revision");
+              const commit = exchanges("storage/commitWrite", "plugin-host", beforeStop).find(
+                (row) =>
+                  success(row) &&
+                  object(row.request.message.params).drainToken === drain.offer.token,
+              );
+              assert.ok(commit, "original Stop final commit");
+              const meta = object(accepted(commit.response.message.result).record);
+              assert.equal(meta.checkpoint, "final");
+              assert.equal(meta.id, recording.id);
+              assert.equal(meta.revision, saved.committedRevision);
+              return { key: saved.id, version: saved.committedRevision };
+            },
             "loaded core Stop saved",
             25_000,
           );
+          checkpoints[`stop-${repeat + 1}`] = {
+            reservationId: recording.reservationId,
+            checkpoint: recording.checkpoint,
+            record: final,
+          };
           await command("live");
-          await command("refresh");
-          const page = latestPage("history");
-          assert.ok(page);
-          const rows = object(accepted(page.result).chunk).entries as ObjectValue[];
-          const shortRecord = rows.find((row) => JSON.stringify(row).includes("W15 background"));
+          const refreshed = await command("refresh");
+          const page = await installedAfter(refreshed.response.sequence, [final]);
+          const shortRecord = page.history!.find(
+            (row) => row.key === final.key && row.cells.includes(name),
+          );
           assert.ok(shortRecord, "Original short recording history row");
-          await rowAction("history", String(shortRecord.key), "Delete", "delete-history");
-          await command("start");
+          const deleted = await rowAction(
+            shortRecord,
+            page.revisions.history!,
+            "Delete",
+            "delete-history",
+          );
+          assert.ok(
+            exchanges("storage/delete", "plugin-host", refreshed.response.sequence).some(
+              (row) =>
+                success(row) &&
+                object(row.request.message.params).id === final.key &&
+                object(row.request.message.params).expectedRevision === final.version,
+            ),
+            "matching successful storage delete",
+          );
+          await installedAfter(deleted, originals, { absent: final.key });
+          recording = await startRecording(repeat === 0);
           if (repeat < 19) {
-            await command("refresh");
-            await rowAction("history", String(originals[0]!.key), "View", "view-record");
-            await rowAction("history", String(originals[1]!.key), "Compare", "compare-record");
-            await until(
-              () =>
-                js<boolean>(
-                  "window.labLoad.inspect().charts.length === 4 && window.labLoad.inspect().charts.every(c => c.entries.length === 1600)",
-                ),
-              "maximum charts before repeated Stop",
-            );
+            const refreshed = await command("refresh");
+            await compareOriginals(await installedAfter(refreshed.response.sequence, originals));
           }
         }
         const reserve = exchanges("devices/recording/reserve").filter(success).at(-1)!;
