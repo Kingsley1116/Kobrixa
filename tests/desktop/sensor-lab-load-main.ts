@@ -1,6 +1,7 @@
 import { persistenceClock } from "../../apps/desktop/src/main/plugins/persistence/clock.js";
 import assert from "node:assert/strict";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { realpath, writeFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { app, BrowserWindow, ipcMain } from "electron";
@@ -78,6 +79,221 @@ async function until<T>(
   }
 }
 
+function sameControl(expected: ObjectValue, actual: ObjectValue) {
+  return ["tag", "text", "node", "ariaLabel", "dialog", "status", "close"].every(
+    (key) => expected[key] === actual[key],
+  );
+}
+
+// Only proven misses can be retried. DOM ids identify the endpoints of a
+// gesture; semantic fields identify the requested control across re-renders.
+export function confirmedControl(
+  label: string,
+  expected: ObjectValue,
+  down: ObjectValue,
+  up: ObjectValue,
+  events: readonly ObjectValue[],
+): boolean {
+  const actual = object(up.hit),
+    pressed = object(down.hit);
+  if (typeof down.targetId === "number" && down.targetId === up.targetId) {
+    assert.ok(
+      sameControl(expected, pressed) && sameControl(expected, actual),
+      `Wrong control for ${label}: expected ${JSON.stringify(expected)}, received ${JSON.stringify({ down, up })}`,
+    );
+    return true;
+  }
+  // Group and row containers have no command handler. A common enclosing
+  // label can still activate its input; input changes can precede mouseUp.
+  assert.ok(
+    !(pressed.labelId !== null && pressed.labelId === actual.labelId) &&
+      !pressed.inEditor &&
+      !actual.inEditor &&
+      !pressed.otherAction &&
+      !actual.otherAction &&
+      !events.some((e) => e.type === "input" && e.isTrusted),
+    `Ambiguous native gesture for ${label}: ${JSON.stringify({ down, up })}`,
+  );
+  return false;
+}
+
+type DrainObservation = {
+  offer: DrainOffer;
+  at: number;
+  report?: DrainReport;
+  finishedAt?: number;
+};
+
+// Consume the original wire incrementally: polling for half an hour must not
+// re-pair every earlier read. Only the selected reservation's final holds bytes.
+export function backgroundRecordingProbe(
+  wire: readonly Wire[],
+  drains: readonly DrainObservation[],
+  reserve: { request: Wire; response: Wire },
+  recording: { id: string; checkpoint: string; reservationId: string },
+) {
+  const value = accepted(reserve.response.message.result);
+  const first = object(value.firstFrame).sequence;
+  assert.equal(object(value.reservation).reservationId, recording.reservationId);
+  assert.ok(typeof first === "number" && Number.isSafeInteger(first));
+  assert.equal(object(value.reservation).firstSequence, first);
+  const sequences = new Set([first]);
+  const pending = new Map<unknown, Wire>();
+  type Final = { input: ObjectValue; chunks: Map<number, Buffer>; record?: ObjectValue };
+  const finals = new Map<unknown, Final>();
+  let index = wire.indexOf(reserve.response);
+  assert.ok(index >= 0, "background reserve receipt");
+  index++;
+  return () => {
+    for (; index < wire.length; index++) {
+      const event = wire[index]!,
+        m = event.message;
+      if (!isDeepStrictEqual(event.owner, reserve.request.owner)) continue;
+      if (event.direction === "plugin-host" && m.method) {
+        const params = object(m.params ?? {});
+        if (
+          (m.method === "devices/recording/read" &&
+            params.reservationId === recording.reservationId) ||
+          (m.method === "storage/beginWrite" &&
+            object(params.target).mode === "replace" &&
+            object(params.target).id === recording.id &&
+            params.checkpoint &&
+            object(params.checkpoint).handle === recording.checkpoint &&
+            object(params.checkpoint).phase === "final") ||
+          ((m.method === "storage/writeChunk" || m.method === "storage/commitWrite") &&
+            finals.has(params.write))
+        )
+          pending.set(m.id, event);
+        continue;
+      }
+      if (event.direction !== "host-plugin" || m.method) continue;
+      const request = pending.get(m.id);
+      if (!request) continue;
+      pending.delete(m.id);
+      if (object(m.result ?? {}).ok !== true) continue;
+      const result = accepted(m.result),
+        params = object(request.message.params);
+      switch (request.message.method) {
+        case "devices/recording/read":
+          assert.equal(object(result.reservation).reservationId, recording.reservationId);
+          for (const frame of result.frames as ObjectValue[]) {
+            assert.ok(
+              typeof frame.sequence === "number" &&
+                Number.isSafeInteger(frame.sequence) &&
+                frame.sequence >= first,
+            );
+            sequences.add(frame.sequence);
+          }
+          break;
+        case "storage/beginWrite":
+          assert.equal(result.id, recording.id);
+          assert.equal(typeof result.write, "string");
+          finals.set(result.write, { input: params, chunks: new Map() });
+          break;
+        case "storage/writeChunk": {
+          const final = finals.get(params.write)!;
+          assert.ok(typeof params.offset === "number" && typeof params.data === "string");
+          const bytes = Buffer.from(params.data, "base64");
+          assert.equal(result.receivedBytes, params.offset + bytes.length);
+          const previous = final.chunks.get(params.offset);
+          if (previous) assert.deepEqual(previous, bytes, "identical replay of a final chunk");
+          final.chunks.set(params.offset, bytes);
+          break;
+        }
+        case "storage/commitWrite": {
+          const final = finals.get(params.write)!;
+          assert.equal(params.drainToken, final.input.drainToken);
+          const record = object(result.record);
+          assert.equal(record.id, recording.id);
+          assert.equal(record.checkpoint, "final");
+          assert.equal(record.revision, object(result.receipt).revision);
+          final.record = record;
+          break;
+        }
+      }
+    }
+    const drain = drains.find(
+      (d) =>
+        d.offer.reason === "reservation-ended" &&
+        isDeepStrictEqual(d.offer.owner, reserve.request.owner) &&
+        d.offer.checkpoints.some(
+          (c) =>
+            c.record.id === recording.id &&
+            c.checkpoint === recording.checkpoint &&
+            c.reservationEnd?.reservationId === recording.reservationId,
+        ),
+    );
+    if (!drain?.report) return { distinctFrames: sequences.size };
+    const end = drain.offer.checkpoints.find(
+      (c) =>
+        c.checkpoint === recording.checkpoint &&
+        c.record.id === recording.id &&
+        c.reservationEnd?.reservationId === recording.reservationId,
+    )!.reservationEnd!;
+    const reported = drain.report.records.find((r) => r.final && r.id === recording.id);
+    const final = [...finals.values()].find(
+      (f) =>
+        f.input.drainToken === drain.offer.token &&
+        f.record &&
+        f.record.revision === reported?.committedRevision,
+    );
+    let persisted = null;
+    if (final?.record) {
+      let offset = 0;
+      const buffers = [];
+      for (const [at, bytes] of [...final.chunks].sort(([a], [b]) => a - b)) {
+        assert.equal(at, offset, "contiguous final write");
+        buffers.push(bytes);
+        offset += bytes.length;
+      }
+      const bytes = Buffer.concat(buffers),
+        sha256 = createHash("sha256").update(bytes).digest("hex");
+      assert.equal(offset, final.input.byteLength);
+      assert.equal(offset, final.record.byteLength);
+      assert.equal(sha256, final.input.sha256);
+      assert.equal(sha256, final.record.sha256);
+      const payload = JSON.parse(bytes.toString("utf8"));
+      assert.equal(payload.frames.length, payload.frameCount);
+      persisted = {
+        id: recording.id,
+        revision: final.record.revision,
+        sha256,
+        frameCount: payload.frameCount,
+        durationMs: payload.durationMs,
+        reason: payload.reason,
+      };
+    }
+    return {
+      distinctFrames: sequences.size,
+      terminal: {
+        reservationId: recording.reservationId,
+        reservedAt: reserve.response.at,
+        terminalOfferAt: drain.at,
+        elapsedMs: drain.at - reserve.response.at,
+        distinctFrames: sequences.size,
+        firstSequence: first,
+        lastSequence: end.lastSequence,
+        reason: end.reason,
+        drainState: drain.report.state,
+        blocker: drain.report.blocker,
+        persisted,
+      },
+    };
+  };
+}
+
+export function requireFullBackground(
+  terminal: NonNullable<ReturnType<ReturnType<typeof backgroundRecordingProbe>>["terminal"]>,
+) {
+  assert.ok(
+    terminal.distinctFrames >= 3600 &&
+      terminal.persisted?.frameCount === 3600 &&
+      terminal.drainState === "saved" &&
+      !terminal.blocker,
+    `Background recording ended without a saved 3600-frame payload: ${JSON.stringify(terminal)}`,
+  );
+}
+
 /** Native producer only. Every Lab action traverses generic renderer -> preload -> host -> original SDK. */
 export function runNativeLabLoad(): void {
   assert.equal(app.isReady(), false, "Primary lock must precede Electron readiness");
@@ -97,12 +313,7 @@ export function runNativeLabLoad(): void {
   const launches: ObjectValue[] = [],
     exits: ObjectValue[] = [],
     gate: ObjectValue[] = [];
-  const drains: Array<{
-    offer: DrainOffer;
-    at: number;
-    report?: DrainReport;
-    finishedAt?: number;
-  }> = [];
+  const drains: DrainObservation[] = [];
   const logs: string[] = [],
     failures: string[] = [];
   const checkpoints: ObjectValue = {};
@@ -456,39 +667,128 @@ export function runNativeLabLoad(): void {
           window.webContents.executeJavaScript(source) as Promise<T>;
         const click = async (selector: string, text?: string) => {
           const find = `Array.from(document.querySelectorAll(${JSON.stringify(selector)})).find(e => ${text === undefined ? "true" : `e.textContent.trim() === ${JSON.stringify(text)}`})`;
-          await until(
-            () =>
-              js<boolean>(
-                `(() => { const e=${find}; if(!e || e.disabled) return false; e.scrollIntoView({block:'center'}); return true; })()`,
-              ),
-            `enabled target ${selector} ${text ?? ""}`,
-          );
-          await pause(100);
-          const bounds = await js<{
+          type Bounds = {
             x: number;
             y: number;
-            targetId: number;
-            ariaLabel: string | null;
-          }>(
-            `(() => { const e=${find}; const r=e.getBoundingClientRect(); if(e.disabled || r.width<=0 || r.height<=0) throw Error('Target unavailable'); return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2),targetId:window.labNativeTargetId(e),ariaLabel:e.getAttribute("aria-label")}; })()`,
-          );
-          checkpoints[`input-${sequence}`] = {
-            stage,
-            selector,
-            text,
-            at: wall(),
-            targetId: bounds.targetId,
-            ariaLabel: bounds.ariaLabel,
+            frameAt: number;
+            targetId: number | null;
+            hit: ObjectValue;
           };
-          for (const type of ["mouseDown", "mouseUp"] as const) {
-            window.webContents.sendInputEvent({
-              type,
-              x: bounds.x,
-              y: bounds.y,
-              button: "left",
-              clickCount: 1,
-            });
-            await pause(30);
+          const label = `${selector} ${text ?? ""}`;
+          const deadline = performance.now() + observationTimeout;
+          const remaining = () => Math.max(0, deadline - performance.now());
+          // A hidden renderer may not deliver an animation frame. Bound that
+          // read by the same deadline as hit-testing and all three attempts.
+          let timer: ReturnType<typeof setTimeout>;
+          const expired = new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(Error(`Missing observation: settled target ${label}`)),
+              remaining(),
+            );
+          });
+          try {
+            for (let attempt = 1; attempt <= 3; attempt++) {
+              let previous: Bounds | null = null;
+              const bounds = await until(
+                async () => {
+                  const next = await Promise.race([
+                    expired,
+                    js<Bounds | null>(`new Promise(resolve => requestAnimationFrame(frameAt => {
+                  const e=${find};
+                  if(!e || e.disabled) return resolve(null);
+                  e.scrollIntoView({block:"center"});
+                  const r=e.getBoundingClientRect(), x=r.x+r.width/2, y=r.y+r.height/2;
+                  if(!r.width || !r.height || !e.contains(document.elementFromPoint(Math.round(x),Math.round(y)))) return resolve(null);
+                  const ctl=e.closest("button,input,select,label");
+                  resolve({x,y,frameAt,targetId:ctl ? window.labNativeTargetId(ctl) : null,hit:window.labLoad.hit(e)});
+                }))`),
+                  ]);
+                  const stable =
+                    next &&
+                    previous &&
+                    next.x === previous.x &&
+                    next.y === previous.y &&
+                    next.frameAt > previous.frameAt &&
+                    sameControl(previous.hit, next.hit);
+                  const earlier = previous;
+                  previous = next;
+                  return stable && next && earlier
+                    ? { ...next, previousFrameAt: earlier.frameAt }
+                    : null;
+                },
+                `enabled, settled target ${label}`,
+                remaining(),
+              );
+              assert.ok(remaining() > 0, `Click deadline: ${label}`);
+              const after = sequence,
+                start = native.length,
+                x = Math.round(bounds.x),
+                y = Math.round(bounds.y);
+              const evidence: ObjectValue = {
+                stage,
+                selector,
+                text,
+                at: wall(),
+                targetId: bounds.targetId,
+                ariaLabel: bounds.hit.ariaLabel,
+                expected: bounds.hit,
+                centre: [bounds.x, bounds.y],
+                layoutFrames: [bounds.previousFrameAt, bounds.frameAt],
+                attempt,
+                x,
+                y,
+              };
+              checkpoints[`input-${after}`] = evidence;
+              for (const type of ["mouseDown", "mouseUp"] as const) {
+                window.webContents.sendInputEvent({ type, x, y, button: "left", clickCount: 1 });
+                await pause(30);
+              }
+              const { down, up } = await until(
+                () => {
+                  const events = native
+                    .slice(start)
+                    .filter(
+                      (e) =>
+                        e.isTrusted &&
+                        Number(e.sequence) > after &&
+                        e.button === 0 &&
+                        e.x === x &&
+                        e.y === y,
+                    );
+                  const down = events.find((e) => e.type === "pointerdown");
+                  const up =
+                    down &&
+                    events.find(
+                      (e) =>
+                        e.type === "pointerup" &&
+                        Number(e.sequence) > Number(down.sequence) &&
+                        e.pointer === down.pointer,
+                    );
+                  return down && up && { down, up };
+                },
+                `trusted pointer pair for ${label}`,
+                remaining(),
+              );
+              Object.assign(evidence, { down, up });
+              if (bounds.targetId === null) {
+                assert.equal(selector, "#load-editor", "unrecognized non-control target");
+                await until(
+                  () =>
+                    js<boolean>(
+                      'document.querySelector("#load-editor")?.contains(document.activeElement)',
+                    ),
+                  "Monaco editor focused",
+                  remaining(),
+                );
+                return;
+              }
+              if (confirmedControl(label, bounds.hit, down, up, native.slice(start))) return;
+              evidence.miss = true;
+              const detail = `${label}: ${JSON.stringify({ down, up })}`;
+              if (attempt === 3) throw Error("Three native click misses " + detail);
+            }
+          } finally {
+            clearTimeout(timer!);
           }
         };
         const state = () => {
@@ -585,6 +885,7 @@ export function runNativeLabLoad(): void {
           expected: readonly Pick<HistoryRow, "key" | "version">[],
           options: {
             maximum?: boolean;
+            live?: boolean;
             captureMaximum?: boolean;
             absent?: string;
             count?: number;
@@ -598,6 +899,7 @@ export function runNativeLabLoad(): void {
                 revisions: Record<string, number>;
                 history?: HistoryRow[];
                 chartSizes: number[];
+                chartViews: string[];
                 maximum?: ObjectValue;
               } | null>(`window.labLoad.installed(${options.captureMaximum === true})`);
               const panel = state();
@@ -627,9 +929,10 @@ export function runNativeLabLoad(): void {
                   isDeepStrictEqual(object(row.message.params).binding, panel.binding),
               );
               if (!began) return;
-              const ids = options.maximum
-                ? ["history", "chart0", "chart1", "chart2", "chart3"]
-                : ["history"];
+              const ids =
+                options.maximum || options.live
+                  ? ["history", "chart0", "chart1", "chart2", "chart3"]
+                  : ["history"];
               const confirmed = exchanges("ui/dataSnapshot", "plugin-host", began.sequence).some(
                 (row) => {
                   if (
@@ -650,15 +953,20 @@ export function runNativeLabLoad(): void {
               );
               if (
                 confirmed &&
+                (!options.live ||
+                  (installed.chartViews.length === 4 &&
+                    installed.chartViews.every((view) => view === "recent60s"))) &&
                 (!options.maximum ||
                   (installed.chartSizes.length === 4 &&
                     installed.chartSizes.every((n) => n === 1600)))
               )
                 return installed;
             },
-            options.maximum
-              ? "four installed charts from the comparison publication"
-              : "refreshed history installed on the current binding",
+            options.live
+              ? "installed live presentation after Live"
+              : options.maximum
+                ? "four installed charts from the comparison publication"
+                : "refreshed history installed on the current binding",
           );
         const rowAction = async (
           row: HistoryRow,
@@ -735,11 +1043,15 @@ export function runNativeLabLoad(): void {
               ),
             "read from new reservation",
           );
-          return {
-            reservationId: reservation.reservationId,
-            id: object(registration.request.message.params).id,
-            checkpoint: accepted(registration.response.message.result).checkpoint,
-          };
+          const id = object(registration.request.message.params).id;
+          const checkpoint = accepted(registration.response.message.result).checkpoint;
+          assert.ok(
+            typeof id === "string" &&
+              typeof checkpoint === "string" &&
+              typeof reservation.reservationId === "string",
+            "registered recording identity",
+          );
+          return { reservationId: reservation.reservationId, id, checkpoint };
         };
         stage = "open";
         await click('.plugin-tools-pane [role="tabpanel"] > button', "Open");
@@ -900,7 +1212,8 @@ export function runNativeLabLoad(): void {
             checkpoint: recording.checkpoint,
             record: final,
           };
-          await command("live");
+          const liveCommand = await command("live");
+          await installedAfter(liveCommand.response.sequence, [], { live: true });
           const refreshed = await command("refresh");
           const page = await installedAfter(refreshed.response.sequence, [final]);
           const shortRecord = page.history!.find(
@@ -930,35 +1243,25 @@ export function runNativeLabLoad(): void {
           }
         }
         const reserve = exchanges("devices/recording/reserve").filter(success).at(-1)!;
-        const reservationId = object(
-          accepted(reserve.response.message.result).reservation,
-        ).reservationId;
+        const observeBackground = backgroundRecordingProbe(wire, drains, reserve, recording);
         await click('[data-close-contribution="true"]');
         stage = "background-3600";
-        // Full recording uses real broker cadence, never an accelerated clock.
+        const progress = () => {
+          const observation = observeBackground();
+          checkpoints.backgroundFrames = observation.distinctFrames - 1; // firstFrame came from reserve
+          if (observation.terminal) {
+            checkpoints.backgroundTerminal = observation.terminal;
+            requireFullBackground(observation.terminal);
+          }
+          return observation;
+        };
         await until(
-          () => {
-            const frames = exchanges("devices/recording/read")
-              .filter(
-                (row) =>
-                  success(row) &&
-                  object(row.request.message.params).reservationId === reservationId,
-              )
-              .flatMap((row) => accepted(row.response.message.result).frames as ObjectValue[]);
-            checkpoints.backgroundFrames = new Set(frames.map((frame) => frame.sequence)).size;
-            return Number(checkpoints.backgroundFrames) >= 3599;
-          },
+          () => progress().distinctFrames - 1 >= 3599,
           "3600 original frames including reservation firstFrame",
           2_100_000,
         );
         await until(
-          () =>
-            exchanges("storage/commitWrite").some(
-              (row) =>
-                success(row) &&
-                row.request.sequence > reserve.request.sequence &&
-                object(accepted(row.response.message.result).record).checkpoint === "final",
-            ),
+          () => progress().terminal?.persisted,
           "3600-frame automatic final save",
           25_000,
         );

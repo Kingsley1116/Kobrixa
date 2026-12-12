@@ -131,9 +131,30 @@ export async function buildLabLoad(directory) {
           )
             return;
           const code = await readFile(id, "utf8");
+          // Extend the existing trusted-event observer in this test shell only.
+          const marker = "targetId: control ? nativeTargetId(control) : null,";
+          assert.equal(code.split(marker).length, 2, "W15 native input observer");
           return (
-            code +
+            code.replace(
+              marker,
+              marker +
+                '\n            ...(type === "pointerdown" || type === "pointerup" ? {hit: w15Hit(element), x:event.clientX, y:event.clientY, pointer:event.pointerId, button:event.button} : {}),',
+            ) +
             `
+            function w15Hit(element) {
+              const control=element?.closest("button,input,select,label");
+              return {
+                tag:control?.tagName ?? null, text:control?.textContent.trim() ?? null,
+                node:element?.closest("[data-ui-node]")?.getAttribute("data-ui-node") ?? null,
+                ariaLabel:control?.getAttribute("aria-label") ?? null,
+                dialog:!!element?.closest('[role="dialog"]'), status:!!element?.closest("#lab-status"),
+                close:!!element?.closest('[data-close-contribution="true"]'),
+                inEditor:!!element?.closest("#load-editor"),
+                labelId:element?.closest("label") ? nativeTargetId(element.closest("label")) : null,
+                otherAction:!!element?.closest("summary,a[href],[contenteditable=true]")
+              };
+            }
+            window.labLoad.hit = w15Hit;
             window.labLoad.installed = (captureMaximum) => {
               const entry = owner.session.catalog.getSnapshot().entries.find(e =>
                 e.kind === "panel" && e.id === "kobrixa.sensor-lab.panel");
@@ -147,6 +168,7 @@ export async function buildLabLoad(directory) {
                   .map(id => [id, store.revision(id)])),
                 history: store.dataset("history")?.entries,
                 chartSizes: [0,1,2,3].map(i => store.dataset("chart"+i)?.entries.length),
+                chartViews: [0,1,2,3].map(i => store.dataset("chart"+i)?.header.view),
                 ...(captureMaximum ? {maximum:window.labLoad.inspect()} : {})
               };
             };`

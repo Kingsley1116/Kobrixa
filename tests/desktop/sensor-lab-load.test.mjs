@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import {
   maximumOriginals,
@@ -218,4 +219,218 @@ test("latency oracle retains every original percentile/max budget", () => {
   spike.apply[99] = 50.01;
   assert.throws(() => verifyLatencies(spike), /max/);
   assert.throws(() => verifyLatencies({ ...m, input: [] }));
+});
+
+// Bundle just the exported observers; no Electron bootstrap, worker or native
+// module is needed to feed the producer its original wire/report shapes.
+async function loadProducerObservers() {
+  const { createRequire } = await import("node:module");
+  const require = createRequire(import.meta.url);
+  const { build } = createRequire(require.resolve("vitest/package.json"))("esbuild");
+  const result = await build({
+    stdin: {
+      contents:
+        'export { backgroundRecordingProbe, requireFullBackground, confirmedControl } from "./sensor-lab-load-main.ts"',
+      resolveDir: import.meta.dirname,
+    },
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    write: false,
+    plugins: [
+      {
+        name: "isolate-producer-observers",
+        setup(build) {
+          build.onResolve({ filter: /^(electron$|\.\.)/ }, (args) =>
+            args.importer.endsWith("sensor-lab-load-main.ts")
+              ? { path: args.path, external: true, sideEffects: false }
+              : undefined,
+          );
+        },
+      },
+    ],
+  });
+  return import(
+    "data:text/javascript;base64," + Buffer.from(result.outputFiles[0].text).toString("base64")
+  );
+}
+const { backgroundRecordingProbe, requireFullBackground, confirmedControl } =
+  await loadProducerObservers();
+
+function backgroundFixture() {
+  const owner = {
+    pluginId: "lab",
+    processEpoch: "process",
+    hostEpoch: "host",
+    generation: 1,
+    sourceKey: "builtin:lab",
+  };
+  const wire = [],
+    drains = [],
+    recording = { reservationId: "reservation", checkpoint: "checkpoint", id: "record" };
+  let rpc = 0;
+  function exchange(method, params, value) {
+    const id = ++rpc;
+    const request = {
+      sequence: wire.length + 1,
+      at: 100 + wire.length,
+      owner,
+      direction: "plugin-host",
+      message: { id, method, params },
+    };
+    const response = {
+      sequence: wire.length + 2,
+      at: 101 + wire.length,
+      owner,
+      direction: "host-plugin",
+      message: { id, result: { ok: true, value } },
+    };
+    wire.push(request, response);
+    return { request, response };
+  }
+  const reserve = exchange(
+    "devices/recording/reserve",
+    {},
+    {
+      firstFrame: { sequence: 10 },
+      reservation: { reservationId: recording.reservationId, firstSequence: 10 },
+    },
+  );
+  const observe = backgroundRecordingProbe(wire, drains, reserve, recording);
+  const read = (seq, id = recording.reservationId) =>
+    exchange(
+      "devices/recording/read",
+      { reservationId: id },
+      { reservation: { reservationId: id }, frames: seq.map((sequence) => ({ sequence })) },
+    );
+  const finish = (count, target = recording) => {
+    const bytes = Buffer.from(
+      JSON.stringify({
+        frameCount: count,
+        frames: Array.from({ length: count }, (_, i) => ({ sequence: 10 + i })),
+        reason: "limit",
+        durationMs: 1800000,
+      }),
+    );
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const token = "drain-" + target.id,
+      write = "write-" + target.id,
+      revision = "revision-" + target.id;
+    exchange(
+      "storage/beginWrite",
+      {
+        target: { mode: "replace", id: target.id },
+        checkpoint: { handle: target.checkpoint, phase: "final" },
+        drainToken: token,
+        byteLength: bytes.length,
+        sha256,
+      },
+      { write, id: target.id },
+    );
+    exchange(
+      "storage/writeChunk",
+      { write, offset: 0, data: bytes.toString("base64") },
+      { receivedBytes: bytes.length },
+    );
+    exchange(
+      "storage/commitWrite",
+      { write, drainToken: token },
+      {
+        record: { id: target.id, checkpoint: "final", revision, sha256, byteLength: bytes.length },
+        receipt: { revision },
+      },
+    );
+    drains.push({
+      at: reserve.response.at + 1800000,
+      offer: {
+        owner,
+        reason: "reservation-ended",
+        token,
+        checkpoints: [
+          {
+            record: { id: target.id },
+            checkpoint: target.checkpoint,
+            reservationEnd: {
+              reservationId: target.reservationId,
+              reason: "limit",
+              lastSequence: 9 + count,
+            },
+          },
+        ],
+      },
+      report: {
+        state: "saved",
+        blocker: false,
+        records: [{ id: target.id, final: true, committedRevision: revision }],
+      },
+    });
+    return sha256;
+  };
+  return { observe, read, finish, recording };
+}
+test("matching short final reports the persisted count, elapsed time, reason and verified hash immediately", async () => {
+  const f = backgroundFixture();
+  const sha = f.finish(1);
+  const { terminal } = f.observe();
+  assert.equal(terminal.distinctFrames, 1);
+  assert.equal(terminal.elapsedMs, 1800000);
+  assert.equal(terminal.reason, "limit");
+  assert.equal(terminal.persisted.frameCount, 1);
+  assert.equal(terminal.persisted.sha256, sha);
+  assert.throws(() => requireFullBackground(terminal), new RegExp(sha));
+});
+test("a different reservation's saved final cannot end the background wait", async () => {
+  const f = backgroundFixture();
+  f.finish(2, {
+    id: "other-record",
+    checkpoint: "other-checkpoint",
+    reservationId: "other-reservation",
+  });
+  assert.deepEqual(f.observe(), { distinctFrames: 1 });
+});
+test("firstFrame and duplicate reads count once, across observations and reservations", async () => {
+  const f = backgroundFixture();
+  f.read([10, 11, 11]);
+  assert.equal(f.observe().distinctFrames, 2);
+  f.read([11, 12]);
+  f.read([13], "other");
+  assert.deepEqual(f.observe(), { distinctFrames: 3 });
+});
+test("a matched full final needs 3600 distinct observations and 3600 persisted frames", async () => {
+  const f = backgroundFixture();
+  f.read(Array.from({ length: 3599 }, (_, i) => i + 11));
+  assert.equal(f.observe().terminal, undefined);
+  f.finish(3600);
+  assert.doesNotThrow(() => requireFullBackground(f.observe().terminal));
+  const missing = backgroundFixture();
+  missing.finish(3600);
+  assert.throws(() => requireFullBackground(missing.observe().terminal), /3600-frame payload/);
+  const short = backgroundFixture();
+  short.read(Array.from({ length: 3599 }, (_, i) => i + 11));
+  short.finish(3599);
+  assert.throws(() => requireFullBackground(short.observe().terminal), /3599/);
+});
+test("native click distinguishes a re-created control, a wrong click, and the two recorded misses", async () => {
+  const expected = {
+    tag: "BUTTON",
+    node: "refresh",
+    ariaLabel: null,
+    text: "Refresh",
+    labelId: null,
+  };
+  const hit = (id, props) => ({ targetId: id, hit: { ...expected, ...props } });
+  const space = hit(null, { tag: null, node: "root", text: null });
+  assert.equal(confirmedControl("refresh", expected, hit(99), hit(99), []), true);
+  assert.equal(confirmedControl("refresh", expected, hit(8), space, []), false);
+  assert.equal(confirmedControl("refresh", expected, space, space, []), false);
+  for (const wrong of [{ node: "live" }, { ariaLabel: "other row" }, { text: "Delete" }])
+    assert.throws(
+      () => confirmedControl("refresh", expected, hit(9, wrong), hit(9, wrong), []),
+      /Wrong control/,
+    );
+  assert.throws(
+    () =>
+      confirmedControl("refresh", expected, hit(8), space, [{ type: "input", isTrusted: true }]),
+    /Ambiguous/,
+  );
 });
