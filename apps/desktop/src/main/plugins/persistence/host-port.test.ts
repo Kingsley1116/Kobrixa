@@ -7,7 +7,10 @@ import { settingsRequests } from "./settings-service.js";
 import { bindPersistenceRoutes170 } from "../controller.js";
 import type { PersistenceBackend, PublicationTicket, StoredRecovery } from "./engine-port.js";
 import type { CommonEventLedgerPort } from "@kobrixa/plugin-runtime";
-import type { DrainDispatcher } from "@kobrixa/plugin-runtime";
+import { unavailableUi150, type DrainDispatcher } from "@kobrixa/plugin-runtime";
+import { LifecycleCoordinator } from "../../device-broker/lifecycle-coordinator.js";
+import { Reservations } from "../../device-broker/reservations.js";
+import { channel, frame } from "../../device-broker/fake-provider.js";
 import { createMemoryChannelPair, RpcPeer } from "@kobrixa/plugin-protocol";
 import { RetainedPersistenceChannel } from "../../../../../../packages/plugin-runtime/src/supervisor.js";
 const owner = {
@@ -556,6 +559,70 @@ function checkpointFixture() {
   f.input.coreActions = { claim: () => true, isClaimed: () => true, complete() {} };
   return { ...f, rows, record: () => record };
 }
+
+it("W2S2BI broker end reaches the persistence lifecycle before returning", async () => {
+  const f = checkpointFixture();
+  const reservations = new Reservations(f.input.now);
+  f.input.reservations = reservations;
+  const sessionId = randomUUID();
+  const reserved = await reservations.reserve({
+    owner,
+    sessionId,
+    providerGeneration: 1,
+    channels: [channel()],
+    sourceRevision: 1,
+    check() {},
+    fresh: async () => ({ sessionId, revision: 1, status: "fresh", ageMs: 0, frame: frame() }),
+  });
+  const reservation = reserved.reservation.reservationId;
+  const fence = vi.spyOn(f.backend.engine, "fenceTarget");
+  const host = await createPersistenceHost(f.input);
+  const persistence = host.participant;
+  const unexpected = (): never => {
+    throw new Error("Unexpected device operation");
+  };
+  const resources = { retire: unexpected, retireProvider: unexpected, beginShutdown: unexpected };
+  const dispatch = vi.fn(f.input.composition.dispatchDrain);
+  const coordinator = new LifecycleCoordinator({
+    ports: { device: resources, persistence, ui: unavailableUi150() },
+    resources,
+    persistence,
+    reservations,
+    dispatch,
+    sessions: { quiesce: unexpected, disconnect: unexpected, resume: unexpected },
+    owners: () => [owner],
+    alive: () => true,
+    now: f.input.now,
+    legacyFlush: unexpected,
+    shutdown: unexpected,
+    report: unexpected,
+  });
+  try {
+    const record = f.record();
+    const registered = await host.request(
+      principal,
+      "storage/registerCheckpoint",
+      {
+        id: record.id,
+        expectedRevision: record.revision,
+        reservation,
+      },
+      new AbortController().signal,
+    );
+    expect(registered.ok).toBe(true);
+    expect(fence).not.toHaveBeenCalled();
+
+    reservations.end(reservation, "released", true);
+    // Same stack as end(): the real lifecycle already fenced this registration.
+    expect(fence).toHaveBeenCalledExactlyOnceWith(owner, record.id, 10000);
+    expect(dispatch).not.toHaveBeenCalled();
+    await coordinator.pendingSession(sessionId);
+    expect(dispatch).toHaveBeenCalledOnce();
+  } finally {
+    coordinator.dispose();
+    await host.dispose();
+  }
+});
 
 function pause() {
   let resolve!: () => void;
