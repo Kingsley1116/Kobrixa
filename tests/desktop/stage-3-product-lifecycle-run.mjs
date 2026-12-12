@@ -166,6 +166,12 @@ function successfulPairs(report, method) {
         : [];
     });
 }
+function verifyPluginStatus(plugin, disabledBy) {
+  assert.ok(plugin, "Missing plugin summary");
+  assert.equal(plugin.status, disabledBy === undefined ? "enabled" : "disabled", plugin.id);
+  assert.equal(plugin.disabledBy, disabledBy, plugin.id);
+}
+
 export function verifyLifecycleCase(report, spec) {
   assert.equal(report.schema, 1);
   assert.equal(report.id, spec.id);
@@ -469,15 +475,20 @@ export function verifyLifecycleCase(report, spec) {
     assert.equal(cp.finished.state.safeMode, !["all-off", "optional-unclean"].includes(spec.event));
     for (const id of ["kobrixa.basic-plus", "kobrixa.ev3"]) {
       const required = cp.finished.state.plugins.find((p) => p.id === id);
-      assert.ok(required?.required && required.enabled, "Required compiler remains enabled");
+      assert.ok(required?.required, "Required compiler remains enabled");
+      verifyPluginStatus(required);
     }
-    if (spec.event === "all-off" || spec.event === "optional-unclean") {
-      for (const feature of features)
-        assert.equal(
-          cp.finished.state.plugins.find((p) => p.id === `kobrixa.${feature}`)?.enabled,
-          spec.event === "optional-unclean",
-        );
-    }
+    const disabledBy =
+      spec.event === "all-off"
+        ? "user"
+        : spec.event === "optional-unclean"
+          ? undefined
+          : "safe-mode";
+    for (const feature of features)
+      verifyPluginStatus(
+        cp.finished.state.plugins.find((plugin) => plugin.id === `kobrixa.${feature}`),
+        disabledBy,
+      );
     if (spec.event.endsWith("unclean")) {
       assert.equal(cp.seedMarker.rendererUnresponsive, spec.event === "renderer-unclean");
       assert.equal(cp.seedMarker.thirdPartyUiContributions, spec.event === "third-party-unclean");
@@ -494,10 +505,10 @@ export function verifyLifecycleCase(report, spec) {
     assert.equal(report.toggles.length, 6);
     for (const row of report.toggles) {
       assert.equal(row.result.ok, true);
+      assert.equal(typeof row.enabled, "boolean");
       for (const slug of features) {
         const actual = row.state.plugins.find((p) => p.id === `kobrixa.${slug}`);
-        assert.ok(actual);
-        assert.equal(actual.enabled, slug === row.feature ? row.enabled : true);
+        verifyPluginStatus(actual, slug === row.feature && !row.enabled ? "user" : undefined);
       }
     }
   } else if (spec.event === "device-kill-lab-recording") {

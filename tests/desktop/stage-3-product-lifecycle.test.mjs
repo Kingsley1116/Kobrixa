@@ -323,6 +323,10 @@ test(
 
 function coldSpecimen(event) {
   const row = specimen();
+  const optionalStatus =
+    event === "optional-unclean"
+      ? { status: "enabled" }
+      : { status: "disabled", disabledBy: event === "all-off" ? "user" : "safe-mode" };
   row.id = event;
   row.launches = [];
   row.exits = [];
@@ -340,9 +344,9 @@ function coldSpecimen(event) {
         ...["kobrixa.basic-plus", "kobrixa.ev3"].map((id) => ({
           id,
           required: true,
-          enabled: true,
+          status: "enabled",
         })),
-        ...features.map((feature) => ({ id: `kobrixa.${feature}`, enabled: event !== "all-off" })),
+        ...features.map((feature) => ({ id: `kobrixa.${feature}`, ...optionalStatus })),
       ],
     },
     launches: [],
@@ -371,10 +375,21 @@ for (const [name, mutate] of Object.entries({
     row.checkpoints.finished.importGates.push({ phase: "freeze" });
   },
   "required compiler disabled": (row) => {
-    row.checkpoints.finished.state.plugins[0].enabled = false;
+    Object.assign(row.checkpoints.finished.state.plugins[0], {
+      status: "disabled",
+      disabledBy: "user",
+    });
+  },
+  "required compiler invalid": (row) => {
+    row.checkpoints.finished.state.plugins[0].status = "invalid";
+  },
+  "required compiler failed": (row) => {
+    row.checkpoints.finished.state.plugins[0].status = "failed";
   },
   "all-off switch lost": (row) => {
-    row.checkpoints.finished.state.plugins[2].enabled = true;
+    const optional = row.checkpoints.finished.state.plugins[2];
+    optional.status = "enabled";
+    delete optional.disabledBy;
   },
 }))
   test(`cold startup rejects ${name}`, () => {
@@ -382,6 +397,19 @@ for (const [name, mutate] of Object.entries({
     mutate(row);
     assert.throws(() => validate(row));
   });
+for (const reason of ["user", undefined]) {
+  test(`cold safe mode rejects ${reason ?? "missing"} disable reason`, () => {
+    const row = coldSpecimen("cold-safe");
+    const optional = row.checkpoints.finished.state.plugins[2];
+    if (reason === undefined) delete optional.disabledBy;
+    else optional.disabledBy = reason;
+    assert.throws(() => validate(row), {
+      code: "ERR_ASSERTION",
+      actual: reason,
+      expected: "safe-mode",
+    });
+  });
+}
 test("optional-only marker must not be turned into global safe mode", () => {
   const row = coldSpecimen("optional-unclean");
   row.checkpoints.finished.state.safeMode = true;
