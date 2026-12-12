@@ -2707,8 +2707,7 @@ it.each(["journal", "record"] as const)(
       };
       const { completedMonotonicMs, ...published } = await writer.publish(ticket);
       expect(published.disposition).toBe("committed");
-      expect(Number.isFinite(completedMonotonicMs)).toBe(true);
-      expect(completedMonotonicMs).toBeGreaterThanOrEqual(0);
+      expect(completedMonotonicMs).toBe(0);
       await writer.dispose();
       for (const cut of [
         "before-publish",

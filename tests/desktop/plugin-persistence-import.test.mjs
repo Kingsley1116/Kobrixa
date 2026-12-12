@@ -969,7 +969,7 @@ test("W12: RF5 join refuses missing groups, duplicate groups and changed source 
     .digest("hex");
   await assert.rejects(joinImportRestart(groups), {
     code: "ERR_ASSERTION",
-    message: new RegExp(alteredDigest + "[\\s\\S]*" + sourceIdentity),
+    operator: "strictEqual",
     actual: alteredDigest,
     expected: sourceIdentity,
   });

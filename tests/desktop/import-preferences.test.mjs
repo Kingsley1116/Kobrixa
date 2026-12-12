@@ -246,6 +246,15 @@ for (const stamped of [false, true])
       () => assertPreferenceTransition({ ...observed, outcome: { ...observed.outcome, extra: 1 } }),
       stamped ? /Unexpected stamped preference outcome/ : /Unexpected disk preference outcome/,
     );
+    for (const value of [-1, NaN, Infinity, null, "1"])
+      assert.throws(
+        () =>
+          assertPreferenceTransition({
+            ...observed,
+            outcome: { ...observed.outcome, completedMonotonicMs: value },
+          }),
+        /Invalid preference completion stamp/,
+      );
   });
 test("after publication unknown cannot become a claimed commit", async () => {
   const d = documents(),
