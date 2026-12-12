@@ -172,22 +172,26 @@ async function makeHost(
   settingsRequests(backend).admit(owner, "b".repeat(64), resolved);
   return host;
 }
-async function readCommitted(backend: PersistenceBackend, ticket: PublicationTicket) {
-  if (ticket.target.kind === "settings") return backend.reads.settings(ticket.owner);
+async function readCommitted(
+  backend: PersistenceBackend,
+  ticket: PublicationTicket,
+  owner = ticket.owner,
+) {
+  if (ticket.target.kind === "settings") return backend.reads.settings(owner);
   assert.equal(ticket.target.kind, "record");
   if (ticket.target.kind !== "record") throw new Error("record expected");
-  const entries = await backend.reads.list(ticket.owner, { limit: 64 });
+  const entries = await backend.reads.list(owner, { limit: 64 });
   const id = ticket.target.id;
   const meta = entries.entries.find((row) => row.id === id);
   if (!meta) return null;
-  const pin = await backend.reads.open(ticket.owner, meta.id, meta.revision);
+  const pin = await backend.reads.open(owner, meta.id, meta.revision);
   try {
     return {
       meta,
-      bytes: Buffer.from(await backend.reads.read(ticket.owner, pin, 0, 262144)).toString("base64"),
+      bytes: Buffer.from(await backend.reads.read(owner, pin, 0, 262144)).toString("base64"),
     };
   } finally {
-    await backend.reads.close(ticket.owner, pin);
+    await backend.reads.close(owner, pin);
   }
 }
 
@@ -441,8 +445,11 @@ export async function runPublication(input: WorkerInput, scenario: Scenario) {
   }
 }
 
-/** Kill an actual worker at a publication boundary, reopen the same disk profile. */
-export async function runRecovery(input: WorkerInput, point: "before-publish" | "after-publish") {
+/** First process: interrupt a real worker and preserve its observations for the restart. */
+export async function interruptRecovery(
+  input: WorkerInput,
+  point: "before-publish" | "after-publish",
+) {
   const first = await launch(input),
     owner = ownerFor(input.profile);
   const old = makeTicket(owner, "record"),
@@ -465,7 +472,7 @@ export async function runRecovery(input: WorkerInput, point: "before-publish" | 
     },
   };
   let trace: ReturnType<PersistenceFaultControl["trace"]> = [];
-  const cleanup = { terminatedWorkers: -1, reopenedWorkers: -1, workerJobs: -1 };
+  let terminatedWorkers: number;
   let interruptedPublication:
     | {
         result: Awaited<ReturnType<PersistenceBackend["engine"]["publish"]>> | null;
@@ -489,30 +496,48 @@ export async function runRecovery(input: WorkerInput, point: "before-publish" | 
     interruptedPublication = await pending;
     assert.notEqual(interruptedPublication.result?.disposition, "committed");
     assert.ok(interruptedPublication.result || interruptedPublication.error);
-    cleanup.terminatedWorkers = persistenceWorkerCount(first.backend);
-    assert.equal(cleanup.terminatedWorkers, 0);
+    terminatedWorkers = persistenceWorkerCount(first.backend);
+    assert.equal(terminatedWorkers, 0);
   } finally {
     await first.control.terminate();
     await first.backend.dispose().catch(() => {});
   }
+  return {
+    point,
+    old: old.ticket,
+    next,
+    expected: (point === "before-publish" ? old.bytes : nextBytes).toString("base64"),
+    trace,
+    interruptedPublication,
+    terminatedWorkers,
+  };
+}
+
+export async function reopenRecovery(
+  input: WorkerInput,
+  interrupted: Awaited<ReturnType<typeof interruptRecovery>>,
+) {
+  const { point, old, next, expected, terminatedWorkers, ...observations } = interrupted;
+  const readOwner = ownerFor(input.profile);
+  assert.notEqual(readOwner.hostEpoch, old.owner.hostEpoch);
+  const cleanup = { terminatedWorkers, reopenedWorkers: -1, workerJobs: -1 };
   const reopened = await launch(input);
   try {
-    const readback = await readCommitted(reopened.backend, old.ticket);
-    const expected = point === "before-publish" ? old.bytes : nextBytes;
+    const readback = await readCommitted(reopened.backend, old, readOwner);
     assert.ok(readback && "bytes" in readback);
-    assert.equal(readback.bytes, expected.toString("base64"));
-    const expectedTicket = point === "before-publish" ? old.ticket : next;
+    assert.equal(readback.bytes, expected);
+    const expectedTicket = point === "before-publish" ? old : next;
     assert.equal(expectedTicket.metadata.kind, "record");
     if (expectedTicket.metadata.kind !== "record") throw new Error("record expected");
     assert.equal(readback.meta.revision, expectedTicket.metadata.record.revision);
     return {
       point,
-      old: old.ticket,
+      old,
       next,
-      expected: expected.toString("base64"),
+      expected,
+      readOwner,
       readback,
-      trace,
-      interruptedPublication,
+      ...observations,
       restartTrace: reopened.control.trace(),
       recovery: reopened.recovery,
       cleanup,

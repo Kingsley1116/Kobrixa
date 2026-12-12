@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, execFileSync } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -586,7 +586,7 @@ async function main() {
     return;
   }
   assert.notEqual(args.includes("--run"), args.includes("--build-only"));
-  const directory = await mkdtemp(path.join(tmpdir(), "kobrixa-w18a-"));
+  const directory = await realpath(await mkdtemp(path.join(tmpdir(), "kobrixa-w18a-")));
   console.log(`W18a artifacts: ${directory}`);
   const identity = await buildLifecycle(directory);
   if (args.includes("--build-only")) return;

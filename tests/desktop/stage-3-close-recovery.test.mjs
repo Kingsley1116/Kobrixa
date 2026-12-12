@@ -134,6 +134,30 @@ test(
         r.runs[i].observation.trace = [];
       });
       if (i >= scenarios.length) {
+        for (const change of [
+          (run) => {
+            delete run.interrupt;
+          },
+          (run) => {
+            run.interrupt.exit.timedOut = true;
+          },
+          (run) => {
+            run.interrupt.exit.code = 1;
+          },
+          (run) => {
+            run.interrupt.exit.signal = "SIGTERM";
+          },
+          (run) => {
+            run.interrupt.exit.pid++;
+          },
+          (run) => {
+            run.interrupt.pid = run.interrupt.exit.pid = run.pid;
+          },
+          (run) => {
+            run.observation.readOwner.hostEpoch = run.observation.old.owner.hostEpoch;
+          },
+        ])
+          mutate((r) => change(r.runs[i]));
         mutate((r) => {
           r.runs[i].observation.readback.bytes = "YQ==";
         });

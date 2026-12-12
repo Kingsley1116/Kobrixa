@@ -41,14 +41,22 @@ export async function buildCloseRecovery(directory, native = false) {
   const worker = path.join(root, "apps/desktop/src/main/plugins/persistence/worker.ts");
   const primary = path.join(root, "apps/desktop/src/main/plugins/profile-writer-lock.ts");
   const execute = `
-    import {runPublication, runRecovery} from ${JSON.stringify(main)};
+    import {runPublication, interruptRecovery, reopenRecovery} from ${JSON.stringify(main)};
     import {writeFile} from 'node:fs/promises';
     import {readFileSync} from 'node:fs';
     import {randomUUID} from 'node:crypto';
     const config = JSON.parse(readFileSync(process.argv.at(-1), 'utf8'));
     const run = async (profile) => {
       const input = {...config, profile};
-      const observation = config.point ? await runRecovery(input, config.point) : await runPublication(input, config.scenario);
+      let observation;
+      if (config.interruptedFile) {
+        const interrupted = JSON.parse(readFileSync(config.interruptedFile, 'utf8'));
+        observation = await reopenRecovery(input, interrupted.observation);
+      } else if (config.point) {
+        observation = await interruptRecovery(input, config.point);
+      } else {
+        observation = await runPublication(input, config.scenario);
+      }
       await writeFile(config.output, JSON.stringify({observation, pid:process.pid, node:process.versions.node, electron:process.versions.electron ?? null}));
     };
     ${
@@ -198,6 +206,17 @@ export function verifyRecovery(row) {
     "Restart must not republish the old ticket",
   );
 }
+function verifyProcess(run, native) {
+  assert.equal(run.exit.code, 0);
+  assert.equal(run.exit.signal, null);
+  assert.equal(run.exit.timedOut, false);
+  assert.ok(Number.isSafeInteger(run.pid) && run.pid > 0);
+  assert.equal(run.exit.pid, run.pid);
+  assert.equal(typeof run.node, "string");
+  if (native) assert.equal(typeof run.electron, "string");
+  else assert.equal(run.electron, null);
+}
+
 export function verifyReceipt(receipt, { requireProduct = false } = {}) {
   assert.equal(receipt.schema, 1);
   assert.equal(receipt.status, "partial");
@@ -209,14 +228,7 @@ export function verifyReceipt(receipt, { requireProduct = false } = {}) {
   for (const file of ["main.mjs", "worker.cjs"])
     assert.match(receipt.identity.artifactHashes[file], /^[a-f0-9]{64}$/);
   receipt.runs.forEach((run, index) => {
-    assert.equal(run.exit.code, 0);
-    assert.equal(run.exit.signal, null);
-    assert.equal(run.exit.timedOut, false);
-    assert.ok(Number.isSafeInteger(run.pid) && run.pid > 0);
-    assert.equal(run.exit.pid, run.pid);
-    assert.equal(typeof run.node, "string");
-    if (receipt.identity.native) assert.equal(typeof run.electron, "string");
-    else assert.equal(run.electron, null);
+    verifyProcess(run, receipt.identity.native);
     if (index < scenarios.length) {
       assert.deepEqual(run.observation.scenario, scenarios[index]);
       verifyObservation(run.observation);
@@ -225,6 +237,10 @@ export function verifyReceipt(receipt, { requireProduct = false } = {}) {
         run.observation.point,
         index === scenarios.length ? "before-publish" : "after-publish",
       );
+      verifyProcess(run.interrupt, receipt.identity.native);
+      assert.notEqual(run.interrupt.pid, run.pid);
+      assert.equal(typeof run.observation.readOwner.hostEpoch, "string");
+      assert.notEqual(run.observation.old.owner.hostEpoch, run.observation.readOwner.hostEpoch);
       verifyRecovery(run.observation);
     }
   });
@@ -245,8 +261,10 @@ export async function verifyArtifacts(directory, identity) {
     );
 }
 
-async function runChild(directory, config, native) {
-  const configPath = path.join(directory, "config.json");
+async function runChild(directory, config, native, deadline) {
+  const prefix = config.point && !config.interruptedFile ? "interrupt-" : "";
+  const configPath = path.join(directory, prefix + "config.json");
+  const log = path.join(directory, prefix + "process.log");
   await mkdir(config.directory, { recursive: true });
   await writeFile(configPath, JSON.stringify(config));
   const require = createRequire(path.join(root, "apps/desktop/package.json"));
@@ -262,10 +280,13 @@ async function runChild(directory, config, native) {
     stream.on("data", (bytes) => logs.push(bytes.toString()));
   let timedOut = false;
   // Harness ceiling only; production 10/20/24/25-second clocks are unchanged.
-  const timer = setTimeout(() => {
-    timedOut = true;
-    child.kill("SIGKILL");
-  }, 45000);
+  const timer = setTimeout(
+    () => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    },
+    Math.max(0, deadline - performance.now()),
+  );
   let exit;
   try {
     exit = await new Promise((resolve, reject) => {
@@ -275,8 +296,11 @@ async function runChild(directory, config, native) {
   } finally {
     clearTimeout(timer);
   }
-  await writeFile(path.join(directory, "process.log"), logs.join(""));
-  await writeFile(path.join(directory, "exit.json"), JSON.stringify({ ...exit, timedOut }));
+  await writeFile(log, logs.join(""));
+  await writeFile(
+    path.join(directory, prefix + "exit.json"),
+    JSON.stringify({ ...exit, timedOut }),
+  );
   if (timedOut || exit.code !== 0 || exit.signal !== null) {
     let failure = null;
     try {
@@ -284,7 +308,7 @@ async function runChild(directory, config, native) {
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
     }
-    return { failure, exit: { ...exit, timedOut }, log: path.join(directory, "process.log") };
+    return { failure, exit: { ...exit, timedOut }, log };
   }
   return { ...JSON.parse(await readFile(config.output, "utf8")), exit: { ...exit, timedOut } };
 }
@@ -298,16 +322,31 @@ export async function runCloseRecovery(directory, native = false) {
   ].entries()) {
     const trial = path.join(directory, String(index));
     await mkdir(trial);
-    const run = await runChild(
-      trial,
-      {
-        ...selection,
-        directory: path.join(trial, "profile"),
-        workerEntry: path.join(directory, "worker.cjs"),
-        output: path.join(trial, "observation.json"),
-      },
-      native,
-    );
+    const config = {
+      ...selection,
+      directory: path.join(trial, "profile"),
+      workerEntry: path.join(directory, "worker.cjs"),
+      output: path.join(trial, "observation.json"),
+    };
+    const deadline = performance.now() + 45000;
+    let run;
+    if (selection.point) {
+      const interruptedFile = path.join(trial, "interrupted.json");
+      const first = await runChild(trial, { ...config, output: interruptedFile }, native, deadline);
+      if (first.exit.code === 0 && first.exit.signal === null && !first.exit.timedOut) {
+        run = await runChild(trial, { ...config, interruptedFile }, native, deadline);
+        run.interrupt = {
+          pid: first.pid,
+          exit: first.exit,
+          node: first.node,
+          electron: first.electron,
+        };
+      } else {
+        run = first;
+      }
+    } else {
+      run = await runChild(trial, config, native, deadline);
+    }
     runs.push(run);
     console.log(
       `${run.exit.code === 0 && !run.exit.timedOut ? "Observed" : "FAILED"} ${index + 1}/14: ${JSON.stringify(selection)}`,
