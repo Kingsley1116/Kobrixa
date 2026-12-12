@@ -46,6 +46,7 @@ import {
   trustedWorkbench,
 } from "../../apps/desktop/src/main/plugins/ui-bridge.js";
 import { persistenceWorkerCount } from "../../apps/desktop/src/main/plugins/persistence/worker.js";
+import type { PluginsResult } from "../../apps/desktop/src/shared/plugins.js";
 import type { IpcHandle } from "../../apps/desktop/src/main/ipc.js";
 
 type Row = Record<string, unknown>;
@@ -57,6 +58,10 @@ const ok = (value: unknown): Row => {
   const result = object(value);
   assert.equal(result.ok, true, JSON.stringify(result));
   return object(result.value);
+};
+const checkedPluginsResult = (result: PluginsResult) => {
+  assert.equal(result.ok, true, JSON.stringify(result));
+  return result;
 };
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 async function until<T>(
@@ -479,11 +484,9 @@ function run(): void {
         } else if (event === "independent-toggles") {
           for (const slug of slugs)
             for (const enabled of [false, true]) {
-              const result = await composition.plugins.setEnabled(
-                `builtin:kobrixa.${slug}`,
-                enabled,
+              const result = checkedPluginsResult(
+                await composition.plugins.setEnabled(`builtin:kobrixa.${slug}`, enabled),
               );
-              ok(result);
               toggles.push({
                 feature: slug,
                 enabled,
@@ -782,12 +785,16 @@ function run(): void {
             await until(() => win.isMinimized(), "Native minimized window");
           } else if (event === "provider-loss") controls.at(-1)!.lose();
           else if (event === "provider-disable")
-            ok(await composition.plugins.setEnabled("builtin:kobrixa.device-ev3", false));
+            checkedPluginsResult(
+              await composition.plugins.setEnabled("builtin:kobrixa.device-ev3", false),
+            );
           else if (event === "provider-replacement")
-            ok(await composition.plugins.reload("builtin:kobrixa.device-ev3"));
+            checkedPluginsResult(await composition.plugins.reload("builtin:kobrixa.device-ev3"));
           else if (event === "suspend-wake") await desktopLifecycle(composition).suspend(sessionId);
           else if (event === "feature-disable")
-            ok(await composition.plugins.setEnabled(`builtin:kobrixa.${feature}`, false));
+            checkedPluginsResult(
+              await composition.plugins.setEnabled(`builtin:kobrixa.${feature}`, false),
+            );
           else if (event === "renderer-freeze") {
             win.webContents.debugger.attach("1.3");
             win.webContents.debugger.on("message", (_, method) => {
@@ -811,6 +818,8 @@ function run(): void {
             );
             await retiring;
           } else if (event === "window-destroyed") {
+            // Keep the acceptance host alive to observe retirement and write its receipt.
+            app.once("window-all-closed", () => {});
             win.destroy();
             await until(
               () => native.some((r) => r.event === "destroyed"),
@@ -951,9 +960,13 @@ function run(): void {
               pairs("devices/motion/start").length + pairs("devices/recording/reserve").length;
             checkpoints.beforeRestore = await snapshot();
             if (event === "provider-disable")
-              ok(await composition.plugins.setEnabled("builtin:kobrixa.device-ev3", true));
+              checkedPluginsResult(
+                await composition.plugins.setEnabled("builtin:kobrixa.device-ev3", true),
+              );
             if (event === "feature-disable")
-              ok(await composition.plugins.setEnabled(`builtin:kobrixa.${feature}`, true));
+              checkedPluginsResult(
+                await composition.plugins.setEnabled(`builtin:kobrixa.${feature}`, true),
+              );
             if (event === "suspend-wake") await desktopLifecycle(composition).resume(sessionId);
             // Registration/reenablement alone must not connect or replay. Reconnection is a later explicit action.
             await pause(1000);
