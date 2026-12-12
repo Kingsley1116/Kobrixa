@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import type { RecordMeta, RecordWrite, ResourceOwner } from "@kobrixa/plugin-protocol";
 import { ReserveNotAdmittedError } from "./engine-port.js";
+import { createPersistenceLifecycle } from "./lifecycle.js";
 import { createRecordService } from "./record-service.js";
 import { PersistenceFault, type RecordDependencies } from "./record-port.js";
 const owner: ResourceOwner = {
@@ -164,6 +165,102 @@ function fixture() {
     },
   };
 }
+async function finalWriteFixture() {
+  const f = fixture();
+  const bytes = new Uint8Array();
+  const original = await f.complete(bytes);
+  f.advance(120001);
+  const unexpected = () => {
+    throw new Error("Unexpected drain or recovery operation during ordinary admission");
+  };
+  const reserveIdentity = vi.fn();
+  const life = createPersistenceLifecycle({
+    ...f.deps,
+    reads: f.deps.read,
+    record: f.deps.read.stat,
+    reservations: { validate: () => null, onEnded: unexpected },
+    persist: async () => {},
+    fence: unexpected,
+    fenceTarget: unexpected,
+    pendingWrites: () => [],
+    pendingPublication: () => false,
+    pendingSettings: () => false,
+    settle: unexpected,
+    recover: unexpected,
+    payload: unexpected,
+    checkpointOpen: () => false,
+    recovery: {
+      reserveIdentity,
+      retry: unexpected,
+      discard: unexpected,
+      recoverySnapshot: unexpected,
+    },
+  });
+  f.deps.checkpoint = life;
+  const target = { id: original.id, expectedRevision: original.record.revision };
+  const registration = await f.service.request(p, "storage/registerCheckpoint", target, signal());
+  if (!registration.ok) throw new Error(JSON.stringify(registration));
+  const final = {
+    ...input(bytes),
+    target: { ...target, mode: "replace" as const },
+    checkpoint: { handle: registration.value.checkpoint, phase: "final" as const },
+  };
+  const beginFinal = () => f.service.request(p, "storage/beginWrite", final, signal());
+  async function abortFinal() {
+    const result = await beginFinal();
+    if (!result.ok) throw new Error(JSON.stringify(result));
+    expect(
+      await f.service.request(p, "storage/abortWrite", { write: result.value.write }, signal()),
+    ).toEqual({ ok: true, value: { disposition: "aborted" } });
+    return result.value.write;
+  }
+  return { ...f, life, reserveIdentity, beginFinal, abortFinal };
+}
+
+it("W2S2B admits 1025 ordinary clean aborts on one open checkpoint", async () => {
+  const f = await finalWriteFixture();
+  for (let i = 0; i < 1025; i++) {
+    await f.abortFinal();
+    f.advance(120001);
+  }
+  expect(f.reserve).toHaveBeenCalledTimes(1026); // Includes the initial create.
+  expect(f.reserveIdentity.mock.calls.map((call) => call[2])).toEqual(["checkpoint"]);
+  expect(f.life.open(owner)).toBe(true);
+  expect(f.service.admittedWrites(owner)).toHaveLength(1);
+});
+
+it("W2S2B admits the next final when the oldest of 64 terminal handles expires", async () => {
+  const f = await finalWriteFixture();
+  const first = await f.abortFinal();
+  for (let i = 1; i < 64; i++) {
+    f.advance(1);
+    await f.abortFinal();
+  }
+  expect(await f.beginFinal()).toMatchObject({
+    ok: false,
+    error: { code: "PLUGIN_E_RESOURCE_LIMIT" },
+  });
+  f.advance(120000 - 63);
+  await f.abortFinal();
+  const writes = f.service.admittedWrites(owner);
+  expect(writes).toHaveLength(64);
+  expect(writes.some((w) => w.ticket.id === first)).toBe(false);
+  expect(f.reserveIdentity.mock.calls.map((call) => call[2])).toEqual(["checkpoint"]);
+});
+
+it("W2S2B releases the public handle after ambiguous reserve and unknown cleanup", async () => {
+  const f = await finalWriteFixture();
+  f.reserve.mockRejectedValueOnce(new Error("lost reserve reply"));
+  const abort = vi.spyOn(f.deps.engine, "abort").mockResolvedValueOnce("unknown");
+  expect(await f.beginFinal()).toMatchObject({ ok: false, error: { code: "PLUGIN_E_STORAGE_IO" } });
+  expect(abort.mock.calls[0]?.[0]).toBe(f.reserve.mock.calls[1]?.[0]);
+  expect(f.service.admittedWrites(owner)).toHaveLength(0);
+  await f.abortFinal();
+  expect(abort.mock.calls[1]?.[0].id).not.toBe(abort.mock.calls[0]?.[0].id);
+  expect(f.life.open(owner)).toBe(true);
+  expect(f.reserveIdentity.mock.calls.map((call) => call[2])).toEqual(["checkpoint"]);
+});
+
 it("admits after two proven gate-slot-limit rejections when ledger capacity returns", async () => {
   const f = fixture(),
     bytes = Buffer.from("new");

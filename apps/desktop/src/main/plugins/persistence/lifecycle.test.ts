@@ -1020,3 +1020,61 @@ it.each(
     );
   },
 );
+
+it("W2S2B releases pre-group checkpoint identities before delayed matching ends", async () => {
+  const f = fixture();
+  const release = vi.fn(),
+    reserve = vi.fn();
+  f.deps.recovery.releaseIdentity = release;
+  f.deps.recovery.reserveIdentity = reserve;
+  f.deps.record = async (_owner, id) => ({ ...record, id });
+  let active = true;
+  f.deps.reservations.validate = (_owner, reservationId) =>
+    active ? { owner, reservationId, sessionId: event.sessionId, providerGeneration: 1 } : null;
+  const rows = [];
+  for (let i = 0; i < 2; i++) {
+    const id = randomUUID(),
+      reservationId = randomUUID();
+    const target = { id, expectedRevision: record.revision };
+    const result = await f.life.register(owner, { ...target, reservation: reservationId });
+    if (!result.ok) throw new Error(JSON.stringify(result));
+    const handle = result.value.checkpoint;
+    rows.push({ target, reservationId, handle });
+  }
+  active = false;
+  f.advance(10099);
+  for (const { target, handle } of rows) {
+    const input: RecordWrite = {
+      target: { ...target, mode: "replace" },
+      checkpoint: { handle, phase: "final" },
+      schemaVersion: 1,
+      byteLength: 0,
+      sha256: record.sha256,
+      label: record.label,
+      kind: record.kind,
+      mediaType: record.mediaType,
+    };
+    expect(f.life.authorize(owner, input)).toBe("final");
+    f.life.committed(owner, input, { ...record, id: target.id, checkpoint: "final" });
+    f.advance(1);
+  }
+  f.advance(120001);
+  expect(
+    (await f.life.register(owner, { id: randomUUID(), expectedRevision: record.revision })).ok,
+  ).toBe(true);
+  for (const { handle, reservationId } of rows) {
+    expect(release).toHaveBeenCalledWith(owner, checkpointRecoveryId(handle));
+    expect(
+      f.life.participant.endReservation(
+        { ...event, reservationId, drain: { ...event.drain!, reservationId } },
+        10100,
+      ),
+    ).toBeNull();
+  }
+  expect(f.life.captured(owner)).toBeUndefined();
+  expect(reserve.mock.calls.map((call) => call[2])).toEqual([
+    "checkpoint",
+    "checkpoint",
+    "checkpoint",
+  ]);
+});
