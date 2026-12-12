@@ -696,6 +696,12 @@ function run(): void {
               () => panelState()?.data["presentation-published"],
               "Lab published initial panel",
             );
+            const recordingName = "W18a lifecycle Lab";
+            await editText("recording-name", recordingName);
+            await until(
+              () => panelState()?.form["recording-name"] === recordingName,
+              "Lab recording name synchronized",
+            );
             await click('[data-ui-node="select-current"] button');
             await click('[data-ui-node="available"] tbody button');
             await click('[data-ui-node="start"] button');
