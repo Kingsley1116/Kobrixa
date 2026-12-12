@@ -622,30 +622,80 @@ function run(): void {
             }
           };
           const open = async (slug: string) => {
-            await click(
-              '[role="tab"]',
+            const title =
               slug === "motor-test"
                 ? "Motor test"
                 : slug === "sensor-lab"
                   ? "Sensor Lab"
-                  : "EV3 device",
+                  : "EV3 device";
+            const tab = `.plugin-tools-pane [role="tab"][title=${JSON.stringify(title)}]`;
+            const selected = await until(
+              () =>
+                js<string | null>(
+                  `document.querySelector(${JSON.stringify(tab)})?.getAttribute("aria-selected")`,
+                ),
+              "open control or opened tab",
             );
-            if (!binding(slug)) {
-              const opened = await until(
-                async () =>
-                  binding(slug) ||
-                  (await js<boolean>(
-                    '!![...document.querySelectorAll("[role=tabpanel] > button")].find(b=>b.textContent==="Open")',
-                  )),
-                "open control or opened tab",
+            // A tab click always calls session.open, even on the selected tab.
+            if (selected === "false") {
+              await click('[role="tab"]', title);
+            } else {
+              assert.equal(selected, "true");
+              const pending = ipc.some(
+                (row) =>
+                  row.channel === "plugins:ui:open" &&
+                  object((row.args as unknown[])[0]).id === `kobrixa.${slug}.panel` &&
+                  row.finishedSequence === undefined,
               );
-              if (opened === true) await click('[role="tabpanel"] > button', "Open");
+              if (!pending && !binding(slug)) await click('[role="tabpanel"] > button', "Open");
             }
             await until(() => binding(slug), `${slug} actual initialized process/panel`);
           };
           const activeSlug = event === "device-kill-lab-recording" ? "sensor-lab" : feature;
+          // The shell selects Lab once its catalog is ready. Wait for that selection
+          // before sending input so startup cannot supersede our selection.
+          await until(
+            () =>
+              js<boolean>(
+                `document.hasFocus() && !!document.querySelector('.plugin-tools-pane [role="tab"][title="Sensor Lab"][aria-selected="true"]')`,
+              ),
+            "initial Lab tab selection in focused renderer",
+          );
           await open(activeSlug);
+          const panelState = () => {
+            const owner = currentOwner(activeSlug),
+              panel = binding(activeSlug);
+            if (!owner || !panel) return;
+            const result = ui.states.state(owner, panel);
+            return result.ok ? result.value : undefined;
+          };
+          const editText = async (field: string, value: string) => {
+            const selector = `[data-ui-node="${field}"] input[type="text"]`;
+            const element = `document.querySelector(${JSON.stringify(selector)})`;
+            await click(selector);
+            await until(
+              () => js<boolean>(`document.activeElement === ${element}`),
+              `native focus ${field}`,
+            );
+            win.webContents.selectAll();
+            await until(
+              () =>
+                js<boolean>(
+                  `(() => { const e = ${element}; return e && document.activeElement === e && e.selectionStart === 0 && e.selectionEnd === e.value.length })()`,
+                ),
+              `native selection ${field}`,
+            );
+            await win.webContents.insertText(value);
+            await until(
+              () => js<boolean>(`${element}?.value === ${JSON.stringify(value)}`),
+              `native field ${field}`,
+            );
+          };
           if (activeSlug === "sensor-lab") {
+            await until(
+              () => panelState()?.data["presentation-published"],
+              "Lab published initial panel",
+            );
             await click('[data-ui-node="select-current"] button');
             await click('[data-ui-node="available"] tbody button');
             await click('[data-ui-node="start"] button');
@@ -656,14 +706,26 @@ function run(): void {
               "Lab committed checkpoint and live original samples",
             );
           } else if (activeSlug === "motor-test") {
+            await until(
+              () => panelState()?.data.available,
+              "Motor panel observed current connection",
+            );
             await click('[data-ui-node="select-current"] button');
-            await click('[data-ui-node="a-mode"] select');
-            for (const keyCode of ["ArrowDown", "Return"])
-              for (const type of ["keyDown", "keyUp"] as const)
-                win.webContents.sendInputEvent({ type, keyCode });
-            await click('[data-ui-node="a-seconds"] input');
-            win.webContents.selectAll();
-            await win.webContents.insertText("5");
+            // Focus the closed select via its label so keys reach the form rather than a native popup.
+            await click('[data-ui-node="a-mode"] label');
+            const mode = `document.querySelector('[data-ui-node="a-mode"] select')`;
+            await until(
+              () => js<boolean>(`document.activeElement === ${mode} && ${mode}.value === "jog"`),
+              "Motor mode focused at Jog",
+            );
+            win.webContents.sendInputEvent({ type: "keyDown", keyCode: "T" });
+            win.webContents.sendInputEvent({ type: "char", keyCode: "t" });
+            win.webContents.sendInputEvent({ type: "keyUp", keyCode: "T" });
+            await until(
+              () => js<boolean>(`${mode}?.value === "timed"`),
+              "Motor timed mode selected",
+            );
+            await editText("a-seconds", "5");
             await click('[data-ui-node="a-start"] button');
             await until(
               () =>
@@ -672,10 +734,12 @@ function run(): void {
               "Live admitted timed motion",
             );
           } else {
+            await until(() => panelState()?.data.presentation, "Device published initial panel");
+            const beforeRefresh = sequence;
             await click('[data-ui-node="refresh-action"] button');
             await until(
               () =>
-                pairs("devices/subscribe").some(
+                pairs("devices/subscribe", beforeRefresh).some(
                   (p) => p.request.owner.pluginId === "kobrixa.device-ev3",
                 ),
               "Device actual observation",
