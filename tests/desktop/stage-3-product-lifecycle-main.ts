@@ -893,7 +893,10 @@ function run(): void {
           if (["renderer-crash", "consumer-kill"].includes(event)) {
             // Reload uses a blank document first: generic UI mounting must not stand in for explicit open.
             if (event === "renderer-crash") {
+              const retiredScope = scope();
+              authority.invalidate(sender);
               openAuthority();
+              assert.notEqual(scope().workbenchInstance, retiredScope.workbenchInstance);
               await win.loadURL("about:blank");
             }
             await pause(1000);
@@ -925,17 +928,19 @@ function run(): void {
             late.instances = ui.states.instances(active.owner);
             checkpoints.lateCallback = late;
             const catalog = await ui.bridge.catalog({});
-            assert.ok(catalog.ok);
+            const opening: Row = { catalog };
+            checkpoints.explicitOpen = opening;
+            assert.ok(catalog.ok, JSON.stringify(catalog));
             const descriptor = catalog.value.entries.find(
               (r) => r.id === `kobrixa.${feature}.panel`,
             );
-            assert.ok(descriptor);
-            const opening: Row = { ...stamp(), input: descriptor };
-            checkpoints.explicitOpen = opening;
+            opening.input = descriptor ?? null;
+            assert.ok(descriptor, JSON.stringify(catalog));
+            Object.assign(opening, stamp());
             const opened = await ui.bridge.open(descriptor);
-            assert.ok(opened.ok);
             opening.result = opened;
             opening.finishedSequence = ++sequence;
+            assert.ok(opened.ok, JSON.stringify(opened));
             checkpoints.reopened = await snapshot();
             assert.ok(binding());
             // Observe no replay after the new process has initialized, not only before reopening.
